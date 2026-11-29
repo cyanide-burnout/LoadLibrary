@@ -527,7 +527,9 @@ Implemented now in `Kernel32.c`:
   `HeapAlloc`, `HeapFree`, `HeapReAlloc`, `HeapSize` (one heap on malloc);
 - thread storage: `TlsAlloc`, `TlsGetValue`, `TlsSetValue`, `TlsFree` (slots
   of the TEB), `FlsAlloc`, `FlsGetValue`, `FlsSetValue`, `FlsFree` (callbacks
-  at the exit of a prepared thread and in `FlsFree`);
+  at the exit of a prepared thread and in `FlsFree`). As in Windows, `TlsFree`
+  and `FlsFree` clear the index in every thread with a TEB that has set a value,
+  and `FlsFree` hands the value of each to the callback; reading takes no lock;
 - modules: `GetModuleHandleA`, `GetModuleHandleW`, `GetProcAddress` (emulated
   KERNEL32.dll and loaded images), `GetModuleFileNameA`,
   `DisableThreadLibraryCalls`;

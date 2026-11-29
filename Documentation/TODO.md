@@ -5,19 +5,6 @@ now and for where the line with Wine is.
 
 ## LoadLibrary
 
-### Kernel32.c
-
-- **Freeing TLS and FLS indexes with other threads alive.** `TlsFree` clears
-  the slot of the calling thread only, Windows clears it in every thread: an
-  index freed and allocated again shows the old value to other threads.
-  `FlsFree` calls the callback for the value of the calling thread only,
-  Windows does it for every thread: values of other threads leak, and a
-  thread exiting during `FlsFree` and a new `FlsAlloc` of the same index may
-  pass its old value to the new callback. It matters only when a DLL with its
-  own CRT is freed or detached while threads that called it are alive. Fix: a
-  list of prepared threads to clear the slot and to collect FLS values in
-  `TlsFree`/`FlsFree`, and the callbacks taken under `SlotLock`.
-
 ### Beyond the line (decided: Wine, see "Where the line is" in Design.md)
 
 Exceptions, the dynamic CRT, real locales, `KUSER_SHARED_DATA` and images that

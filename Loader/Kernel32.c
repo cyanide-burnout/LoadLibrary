@@ -234,46 +234,105 @@ static size_t LIBRARY_ABI HeapSize(void* heap, uint32_t flags, const void* point
 
 // Dynamic TLS (TlsAlloc): slots of the TEB, as in Windows, code may read them there directly; a thread without a TEB
 // keeps them in a thread-local array. FLS (FlsAlloc) lives in a thread-local array, its callbacks run at the exit of
-// a prepared thread for values that are still set, and in FlsFree() for the value of the calling thread
+// a prepared thread for values that are still set.
+//
+// TlsFree() and FlsFree() clear the index in every thread, as Windows does, and FlsFree() hands the value of every
+// thread to the callback: a DLL that takes the index next finds it empty everywhere, not the pointers of a freed DLL
+// (the CRT of a DLL freed while threads that called it are alive). The threads with a TEB are listed for that from
+// their first TlsSetValue() or FlsSetValue() to their exit. Reading stays as it is, without a lock
 
 #define TLS_OUT_OF_INDEXES           0xffffffff
 #define FLS_SLOT_COUNT               128
 
-static pthread_mutex_t SlotLock = PTHREAD_MUTEX_INITIALIZER;
-static uint8_t TlsTaken[LIBRARY_TEB_TLS_SLOT_COUNT];
-static uint8_t FlsTaken[FLS_SLOT_COUNT];
-static __thread void* TlsValues[LIBRARY_TEB_TLS_SLOT_COUNT];
-static __thread void* FlsValues[FLS_SLOT_COUNT];
-static void* FlsCallbacks[FLS_SLOT_COUNT];
-
 typedef void (LIBRARY_ABI *FlsCallback)(void* value);
 
-static void CallFlsCallback(uint32_t index)
+struct SlotThread
 {
-  void* value = FlsValues[index];
+  struct SlotThread* next;
+  void** tls;                  // Slots of its TEB
+  void** fls;                  // Its FlsValues
+};
 
-  if ((value != NULL) &&
-      (FlsCallbacks[index] != NULL))
+static pthread_mutex_t SlotLock = PTHREAD_MUTEX_INITIALIZER;
+static struct SlotThread* SlotThreads;
+static uint8_t TlsTaken[LIBRARY_TEB_TLS_SLOT_COUNT];
+static uint8_t FlsTaken[FLS_SLOT_COUNT];
+static void* FlsCallbacks[FLS_SLOT_COUNT];
+static __thread void* TlsValues[LIBRARY_TEB_TLS_SLOT_COUNT];
+static __thread void* FlsValues[FLS_SLOT_COUNT];
+static __thread struct SlotThread ThisThread;
+static __thread int ThisThreadListed;
+
+static void ListThisThread()
+{
+  uint8_t* block;
+
+  if ((block = GetLibraryTEB()) == NULL)
   {
-    FlsValues[index] = NULL;
-    ((FlsCallback)FlsCallbacks[index])(value);
+    // A thread without a TEB runs no DLL code of its own, its values stay its own
+    return;
+  }
+
+  ThisThread.tls = (void**)(block + LIBRARY_TEB_TLS_SLOTS);
+  ThisThread.fls = FlsValues;
+
+  pthread_mutex_lock(&SlotLock);
+  ThisThread.next  = SlotThreads;
+  SlotThreads      = &ThisThread;
+  ThisThreadListed = 1;
+  pthread_mutex_unlock(&SlotLock);
+}
+
+// A value is taken out of the FLS of a thread together with its callback under the lock, so it goes to the callback
+// once, whether its thread exits first or FlsFree() takes it; the callback runs outside the lock
+static void ReleaseFlsValue(void** values, uint32_t index)
+{
+  void* value;
+  FlsCallback callback;
+
+  pthread_mutex_lock(&SlotLock);
+  value         = values[index];
+  callback      = (FlsCallback)FlsCallbacks[index];
+  values[index] = NULL;
+  pthread_mutex_unlock(&SlotLock);
+
+  if ((value    != NULL) &&
+      (callback != NULL))
+    callback(value);
+}
+
+// At the exit of a prepared thread: its values go to their callbacks, then it leaves the list while its TEB is there
+static void ReleaseThisThread()
+{
+  struct SlotThread** link;
+
+  for (uint32_t index = 0; index < FLS_SLOT_COUNT; index ++)
+    if (FlsValues[index] != NULL)
+      ReleaseFlsValue(FlsValues, index);
+
+  if (ThisThreadListed)
+  {
+    pthread_mutex_lock(&SlotLock);
+    for (link = &SlotThreads; (*link != NULL) && (*link != &ThisThread); link = &(*link)->next);
+    if (*link != NULL)
+      *link = ThisThread.next;
+    ThisThreadListed = 0;
+    pthread_mutex_unlock(&SlotLock);
   }
 }
 
-static void ReleaseFlsValues()
-{
-  for (uint32_t index = 0; index < FLS_SLOT_COUNT; index ++)
-    CallFlsCallback(index);
-}
-
-static uint32_t AllocateSlot(uint8_t* taken, uint32_t count)
+static uint32_t AllocateSlot(uint8_t* taken, uint32_t count, void** callbacks, void* callback)
 {
   uint32_t index;
 
   pthread_mutex_lock(&SlotLock);
   for (index = 0; (index < count) && (taken[index] != 0); index ++);
   if (index < count)
+  {
     taken[index] = 1;
+    if (callbacks != NULL)
+      callbacks[index] = callback;
+  }
   pthread_mutex_unlock(&SlotLock);
 
   return (index < count) ? index : TLS_OUT_OF_INDEXES;
@@ -287,7 +346,7 @@ static void** GetTlsSlot(uint32_t index)
 
 static uint32_t LIBRARY_ABI TlsAlloc()
 {
-  return AllocateSlot(TlsTaken, LIBRARY_TEB_TLS_SLOT_COUNT);
+  return AllocateSlot(TlsTaken, LIBRARY_TEB_TLS_SLOT_COUNT, NULL, NULL);
 }
 
 static void* LIBRARY_ABI TlsGetValue(uint32_t index)
@@ -305,28 +364,32 @@ static int32_t LIBRARY_ABI TlsSetValue(uint32_t index, void* value)
   if (index >= LIBRARY_TEB_TLS_SLOT_COUNT)
     return 0;
 
+  if (!ThisThreadListed)
+    ListThisThread();
+
   *GetTlsSlot(index) = value;
   return 1;
 }
 
 static int32_t LIBRARY_ABI TlsFree(uint32_t index)
 {
+  struct SlotThread* thread;
+
   if (index >= LIBRARY_TEB_TLS_SLOT_COUNT)
     return 0;
 
+  pthread_mutex_lock(&SlotLock);
+  for (thread = SlotThreads; thread != NULL; thread = thread->next)
+    thread->tls[index] = NULL;
   *GetTlsSlot(index) = NULL;
   TlsTaken[index]    = 0;
+  pthread_mutex_unlock(&SlotLock);
   return 1;
 }
 
 static uint32_t LIBRARY_ABI FlsAlloc(void* callback)
 {
-  uint32_t index = AllocateSlot(FlsTaken, FLS_SLOT_COUNT);
-
-  if (index != TLS_OUT_OF_INDEXES)
-    FlsCallbacks[index] = callback;
-
-  return index;
+  return AllocateSlot(FlsTaken, FLS_SLOT_COUNT, FlsCallbacks, callback);
 }
 
 static void* LIBRARY_ABI FlsGetValue(uint32_t index)
@@ -339,20 +402,47 @@ static int32_t LIBRARY_ABI FlsSetValue(uint32_t index, void* value)
   if (index >= FLS_SLOT_COUNT)
     return 0;
 
+  if (!ThisThreadListed)
+    ListThisThread();
+
   FlsValues[index] = value;
   return 1;
 }
 
 static int32_t LIBRARY_ABI FlsFree(uint32_t index)
 {
+  void* value;
+  FlsCallback callback;
+  struct SlotThread* thread;
+
   if (index >= FLS_SLOT_COUNT)
     return 0;
 
-  CallFlsCallback(index);
+  // The value of the calling thread, listed or not, then the values of the other threads one by one, each taken
+  // under the lock and handed to the callback from here, as FlsFree() of Windows does
 
-  FlsValues[index]    = NULL;
+  ReleaseFlsValue(FlsValues, index);
+
+  do
+  {
+    pthread_mutex_lock(&SlotLock);
+    for (thread = SlotThreads; (thread != NULL) && (thread->fls[index] == NULL); thread = thread->next);
+    value    = (thread != NULL) ? thread->fls[index] : NULL;
+    callback = (FlsCallback)FlsCallbacks[index];
+    if (thread != NULL)
+      thread->fls[index] = NULL;
+    pthread_mutex_unlock(&SlotLock);
+
+    if ((value    != NULL) &&
+        (callback != NULL))
+      callback(value);
+  }
+  while (value != NULL);
+
+  pthread_mutex_lock(&SlotLock);
   FlsCallbacks[index] = NULL;
   FlsTaken[index]     = 0;
+  pthread_mutex_unlock(&SlotLock);
   return 1;
 }
 
@@ -1068,5 +1158,5 @@ LIBRARY_PROVIDER(Kernel32Provider, "KERNEL32.dll", Kernel32Imports)
 static void __attribute__((constructor)) InitializeKernel32()
 {
   *(void**)(GetLibraryPEB() + LIBRARY_PEB_PROCESS_HEAP) = PROCESS_HEAP;
-  RegisterLibraryThreadExit(ReleaseFlsValues);
+  RegisterLibraryThreadExit(ReleaseThisThread);
 }

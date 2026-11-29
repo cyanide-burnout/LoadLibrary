@@ -49,13 +49,13 @@ static void* Worker(void* argument)
 // FLS callbacks: at the exit of a prepared thread for values still set, and in FlsFree()
 
 static uint32_t FlsIndex;
-static void* FlsCalled[4];
+static void* FlsCalled[8];
 static int FlsCount = 0;
 static int32_t (LIBRARY_ABI *FlsSet)(uint32_t, void*);
 
 static void LIBRARY_ABI FlsCallbackFunction(void* value)
 {
-  if (FlsCount < 4)
+  if (FlsCount < 8)
     FlsCalled[FlsCount ++] = value;
 }
 
@@ -63,6 +63,28 @@ static void* FlsThread(void* argument)
 {
   PrepareLibraryThread();
   FlsSet(FlsIndex, argument);
+  return NULL;
+}
+
+// A thread that holds values while another one frees the indexes and takes them again
+
+static uint32_t TlsIndex;
+static void* Seen[2];
+static pthread_barrier_t Barrier;
+static int32_t (LIBRARY_ABI *TlsSet)(uint32_t, void*);
+static void* (LIBRARY_ABI *TlsGet)(uint32_t);
+static void* (LIBRARY_ABI *FlsGet)(uint32_t);
+
+static void* HoldingThread(void* argument)
+{
+  PrepareLibraryThread();
+  TlsSet(TlsIndex, (void*)0x4321);
+  FlsSet(FlsIndex, (void*)0x9abc);
+  pthread_barrier_wait(&Barrier);                              // values set
+  pthread_barrier_wait(&Barrier);                              // freed and taken again by the main thread
+  Seen[0] = TlsGet(TlsIndex);
+  Seen[1] = FlsGet(FlsIndex);
+  pthread_barrier_wait(&Barrier);                              // read
   return NULL;
 }
 
@@ -158,6 +180,32 @@ int main()
   CHECK(FlsSet(FlsIndex, (void*)0x5678) == 1);
   CHECK(flsFree(FlsIndex) == 1);
   CHECK((FlsCount == 2) && (FlsCalled[1] == (void*)0x5678));          // FlsFree of the calling thread
+
+  // Freed while another thread holds values: as in Windows the index is cleared in every thread and the value of
+  // every thread goes to the callback, so whoever takes the index next finds it empty there
+  uint32_t (LIBRARY_ABI *tlsAllocate)() = Find("TlsAlloc");
+  int32_t (LIBRARY_ABI *tlsFree)(uint32_t) = Find("TlsFree");
+  TlsSet   = Find("TlsSetValue");
+  TlsGet   = Find("TlsGetValue");
+  FlsGet   = Find("FlsGetValue");
+  TlsIndex = tlsAllocate();
+  FlsIndex = flsAllocate((void*)FlsCallbackFunction);
+  CHECK((TlsIndex != 0xffffffff) && (FlsIndex != 0xffffffff));
+
+  pthread_barrier_init(&Barrier, NULL, 2);
+  pthread_create(&worker, NULL, HoldingThread, NULL);
+  pthread_barrier_wait(&Barrier);
+  CHECK(tlsFree(TlsIndex) == 1);
+  CHECK(flsFree(FlsIndex) == 1);
+  CHECK((FlsCount == 3) && (FlsCalled[2] == (void*)0x9abc));          // the value of the other thread, in FlsFree
+  CHECK(tlsAllocate() == TlsIndex);
+  CHECK(flsAllocate((void*)FlsCallbackFunction) == FlsIndex);
+  pthread_barrier_wait(&Barrier);
+  pthread_barrier_wait(&Barrier);
+  CHECK((Seen[0] == NULL) && (Seen[1] == NULL));                       // taken again, empty in the other thread
+  pthread_join(worker, NULL);
+  CHECK(FlsCount == 3);                                                // and nothing more at its exit
+  pthread_barrier_destroy(&Barrier);
 
   printf("Kernel32: %s\n", failures ? "FAILED" : "ok");
   return failures ? EXIT_FAILURE : EXIT_SUCCESS;
