@@ -692,6 +692,7 @@ static struct Range* GetRanges(struct Source* source, size_t* count)
   uint32_t cursor;
   uint32_t limit;
   size_t functions;
+  size_t capacity;
   size_t number;
   size_t index;
   int sections;
@@ -714,9 +715,12 @@ static struct Range* GetRanges(struct Source* source, size_t* count)
   if ((table = Resolve(source, address, length)) == NULL)
     functions = 0;
 
-  // A gap per function at most, and one more per section
+  // A gap per function at most, and one more per section, as long as the sections do not overlap. A malformed image
+  // with overlapping executable sections gives each of them its gaps again: those past the capacity are left out
 
-  if ((ranges = (struct Range*)calloc(2 * functions + sections + 1, sizeof(struct Range))) == NULL)
+  capacity = 2 * functions + sections + 1;
+
+  if ((ranges = (struct Range*)calloc(capacity, sizeof(struct Range))) == NULL)
     return NULL;
 
   number = 0;
@@ -752,7 +756,8 @@ static struct Range* GetRanges(struct Source* source, size_t* count)
       if (ranges[index].end <= cursor)
         continue;
 
-      if (ranges[index].begin > cursor)
+      if ((ranges[index].begin > cursor) &&
+          (number < capacity))
       {
         ranges[number].begin = cursor;
         ranges[number].end   = (ranges[index].begin < limit) ? ranges[index].begin : limit;
@@ -762,7 +767,8 @@ static struct Range* GetRanges(struct Source* source, size_t* count)
       cursor = ranges[index].end;
     }
 
-    if (cursor < limit)
+    if ((cursor < limit) &&
+        (number < capacity))
     {
       ranges[number].begin = cursor;
       ranges[number].end   = limit;
