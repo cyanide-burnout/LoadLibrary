@@ -18,8 +18,9 @@ the process has them).
 - **Wine** runs a DLL in its own process: the caller needs a second process, a
   pipe or shared memory to talk to it, and Wine packages on every host.
 - **[taviso/loadlibrary](https://github.com/taviso/loadlibrary)** loads 32-bit
-  PE only, so it cannot be used in a 64-bit process, and it emulates a large
-  part of Win32 for one specific DLL.
+  PE and, since November 2026, x64 too, but it is built around one specific DLL:
+  it emulates a large part of Win32 for it and brings hooking (subhook, Zydis on
+  x64) along.
 
 This loader takes the opposite, minimal approach: it does what a DLL needs to
 be mapped and bound, gives every thread a TEB, and adds Win32 functions only
