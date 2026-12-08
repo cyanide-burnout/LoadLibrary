@@ -15,6 +15,8 @@
 #include <pthread.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <cpuid.h>
+#include <dirent.h>
 #include <strings.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -49,11 +51,29 @@ static void LIBRARY_ABI SetLastError(uint32_t value)
     LastError = value;
 }
 
+#define ERROR_FILE_NOT_FOUND         2
+#define ERROR_PATH_NOT_FOUND         3
+#define ERROR_TOO_MANY_OPEN_FILES    4
+#define ERROR_ACCESS_DENIED          5
 #define ERROR_INVALID_HANDLE         6
+#define ERROR_NOT_ENOUGH_MEMORY      8
+#define ERROR_NOT_SAME_DEVICE        17
+#define ERROR_NO_MORE_FILES          18
+#define ERROR_WRITE_PROTECT          19
+#define ERROR_GEN_FAILURE            31
+#define ERROR_SHARING_VIOLATION      32
+#define ERROR_FILE_EXISTS            80
 #define ERROR_INVALID_PARAMETER      87
+#define ERROR_BROKEN_PIPE            109
+#define ERROR_DISK_FULL              112
 #define ERROR_INSUFFICIENT_BUFFER    122
 #define ERROR_MOD_NOT_FOUND          126
 #define ERROR_PROC_NOT_FOUND         127
+#define ERROR_NEGATIVE_SEEK          131
+#define ERROR_SEEK_ON_DEVICE         132
+#define ERROR_DIR_NOT_EMPTY          145
+#define ERROR_ALREADY_EXISTS         183
+#define ERROR_FILENAME_EXCED_RANGE   206
 
 // Identifiers
 
@@ -524,11 +544,53 @@ static const void* LIBRARY_ABI LoadLibraryExW(const uint16_t* name, void* file, 
   return NULL;
 }
 
-// FreeLibrary() of Windows, for the handles LoadLibraryExW() gives
+// GetModuleHandleExW() as GetModuleHandleW() or by an address inside an image. Images keep no count of references
+// for Windows code (the host loads and frees them), so PIN and UNCHANGED_REFCOUNT change nothing, and FreeLibrary()
+// of Windows, which balances a reference GetModuleHandleExW() would take, unloads nothing
+
+#define GET_MODULE_HANDLE_EX_FLAG_PIN                 0x00000001
+#define GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT  0x00000002
+#define GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS        0x00000004
+
+static int32_t LIBRARY_ABI GetModuleHandleExW(uint32_t flags, const uint16_t* name, const void** module)
+{
+  struct Module* image;
+
+  if ((module == NULL) ||
+      ((flags & ~(uint32_t)7) != 0) ||
+      ((flags & (GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT)) ==
+       (GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT)))
+  {
+    if (module != NULL)
+      *module = NULL;
+
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return 0;
+  }
+
+  if ((flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) == 0)
+  {
+    *module = GetModuleHandleW(name);
+    return *module != NULL;
+  }
+
+  if ((image = GetLibraryByAddress(name)) == NULL)
+  {
+    *module = NULL;
+    SetLastError(ERROR_MOD_NOT_FOUND);
+    return 0;
+  }
+
+  *module = image->base;
+  return 1;
+}
 
 static int32_t LIBRARY_ABI FreeKernel32Library(const void* module)
 {
-  if (module == Kernel32Module)
+  struct Module* image;
+
+  if ((module == Kernel32Module) ||
+      (((image = GetLibraryByAddress(module)) != NULL) && (image->base == module)))
     return 1;
 
   SetLastError(ERROR_INVALID_HANDLE);
@@ -716,86 +778,18 @@ static int32_t LIBRARY_ABI TerminateProcess(void* process, uint32_t code)
   abort();
 }
 
+static uint64_t ConvertFileTime(const struct timespec* time)
+{
+  // FILETIME: 100 ns since 1601-01-01
+  return (uint64_t)time->tv_sec * 10000000ULL + time->tv_nsec / 100 + 116444736000000000ULL;
+}
+
 static void LIBRARY_ABI GetSystemTimeAsFileTime(uint64_t* value)
 {
   struct timespec time;
 
-  // 100 ns since 1601-01-01
   clock_gettime(CLOCK_REALTIME, &time);
-  *value = (uint64_t)time.tv_sec * 10000000ULL + time.tv_nsec / 100 + 116444736000000000ULL;
-}
-
-// Handles of standard streams: file descriptors behind small values, as Windows handles are
-
-#define STD_INPUT_HANDLE             ((uint32_t)-10)
-#define STD_OUTPUT_HANDLE            ((uint32_t)-11)
-#define STD_ERROR_HANDLE             ((uint32_t)-12)
-#define HANDLE_BASE                  0x100
-#define FILE_TYPE_UNKNOWN            0
-#define FILE_TYPE_DISK               1
-#define FILE_TYPE_CHAR               2
-#define FILE_TYPE_PIPE               3
-
-static int GetDescriptor(const void* handle)
-{
-  intptr_t value = (intptr_t)handle - HANDLE_BASE;
-  return ((value >= 0) && (value <= 2)) ? (int)value : -1;
-}
-
-static void* LIBRARY_ABI GetStdHandle(uint32_t number)
-{
-  switch (number)
-  {
-    case STD_INPUT_HANDLE:   return (void*)(intptr_t)(HANDLE_BASE + STDIN_FILENO);
-    case STD_OUTPUT_HANDLE:  return (void*)(intptr_t)(HANDLE_BASE + STDOUT_FILENO);
-    case STD_ERROR_HANDLE:   return (void*)(intptr_t)(HANDLE_BASE + STDERR_FILENO);
-  }
-
-  SetLastError(ERROR_INVALID_HANDLE);
-  return (void*)(intptr_t)-1;
-}
-
-static uint32_t LIBRARY_ABI GetFileType(void* handle)
-{
-  struct stat status;
-  int descriptor;
-
-  if (((descriptor = GetDescriptor(handle)) < 0) ||
-      (fstat(descriptor, &status) < 0))
-    return FILE_TYPE_UNKNOWN;
-
-  if (S_ISREG(status.st_mode))
-    return FILE_TYPE_DISK;
-  if (S_ISCHR(status.st_mode))
-    return FILE_TYPE_CHAR;
-  if (S_ISFIFO(status.st_mode) || S_ISSOCK(status.st_mode))
-    return FILE_TYPE_PIPE;
-
-  return FILE_TYPE_UNKNOWN;
-}
-
-static uint32_t LIBRARY_ABI SetHandleCount(uint32_t count)
-{
-  return count;
-}
-
-static int32_t LIBRARY_ABI WriteFile(void* handle, const void* data, uint32_t length, uint32_t* written, void* overlapped)
-{
-  ssize_t result;
-  int descriptor;
-
-  if ((descriptor = GetDescriptor(handle)) < 0)
-  {
-    SetLastError(ERROR_INVALID_HANDLE);
-    return 0;
-  }
-
-  result = write(descriptor, data, length);
-
-  if (written != NULL)
-    *written = (result > 0) ? (uint32_t)result : 0;
-
-  return result >= 0;
+  *value = ConvertFileTime(&time);
 }
 
 // Interlocked singly linked lists: SLIST_HEADER of x64 is 16 bytes, the depth and a sequence in the first quadword,
@@ -1156,6 +1150,886 @@ static int32_t LIBRARY_ABI GetLocaleInfoA(uint32_t locale, uint32_t type, char* 
   return length;
 }
 
+// Files: a handle is a file descriptor behind HANDLE_BASE, a small value as handles of Windows are; the standard
+// handles are the descriptors 0, 1 and 2 until SetStdHandle() changes them. A handle is the descriptor as a shared
+// object of the process sees it: one the host closes and opens again is the new file. Names are UTF-16 (the ANSI page
+// in the functions of A), converted to UTF-8 with \ as /, relative to the current directory of the process; there are
+// no drives, NUL opens /dev/null and the console is not here. Sharing modes are not kept, programs the process runs
+// inherit no descriptor (O_CLOEXEC), OVERLAPPED and FILE_FLAG_DELETE_ON_CLOSE are refused (a name removed after the
+// open could be another file by then)
+
+#define STD_INPUT_HANDLE             ((uint32_t)-10)
+#define STD_OUTPUT_HANDLE            ((uint32_t)-11)
+#define STD_ERROR_HANDLE             ((uint32_t)-12)
+#define HANDLE_BASE                  0x100
+#define INVALID_HANDLE_VALUE         ((void*)(intptr_t)-1)
+#define FILE_TYPE_UNKNOWN            0
+#define FILE_TYPE_DISK               1
+#define FILE_TYPE_CHAR               2
+#define FILE_TYPE_PIPE               3
+#define GENERIC_READ                 0x80000000
+#define GENERIC_WRITE                0x40000000
+#define GENERIC_ALL                  0x10000000
+#define FILE_READ_DATA               0x00000001
+#define FILE_WRITE_DATA              0x00000002
+#define FILE_APPEND_DATA             0x00000004
+#define CREATE_NEW                   1
+#define CREATE_ALWAYS                2
+#define OPEN_EXISTING                3
+#define OPEN_ALWAYS                  4
+#define TRUNCATE_EXISTING            5
+#define FILE_ATTRIBUTE_READONLY      0x00000001
+#define FILE_ATTRIBUTE_HIDDEN        0x00000002
+#define FILE_ATTRIBUTE_DIRECTORY     0x00000010
+#define FILE_ATTRIBUTE_ARCHIVE       0x00000020
+#define FILE_FLAG_BACKUP_SEMANTICS   0x02000000
+#define FILE_FLAG_DELETE_ON_CLOSE    0x04000000
+#define FILE_FLAG_OVERLAPPED         0x40000000
+#define MOVEFILE_REPLACE_EXISTING    0x00000001
+#define MOVEFILE_DELAY_UNTIL_REBOOT  0x00000004
+
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE             (1 << 0)
+#endif
+
+static uint32_t ConvertSystemError(int number)
+{
+  switch (number)
+  {
+    case ENOENT:        return ERROR_FILE_NOT_FOUND;
+    case ENOTDIR:       return ERROR_PATH_NOT_FOUND;
+    case EMFILE:
+    case ENFILE:        return ERROR_TOO_MANY_OPEN_FILES;
+    case EACCES:
+    case EPERM:
+    case EISDIR:        return ERROR_ACCESS_DENIED;
+    case EBADF:         return ERROR_INVALID_HANDLE;
+    case ENOMEM:        return ERROR_NOT_ENOUGH_MEMORY;
+    case EXDEV:         return ERROR_NOT_SAME_DEVICE;
+    case EROFS:         return ERROR_WRITE_PROTECT;
+    case EBUSY:
+    case ETXTBSY:       return ERROR_SHARING_VIOLATION;
+    case EINVAL:        return ERROR_INVALID_PARAMETER;
+    case EPIPE:         return ERROR_BROKEN_PIPE;
+    case ENOSPC:
+    case EDQUOT:        return ERROR_DISK_FULL;
+    case ESPIPE:        return ERROR_SEEK_ON_DEVICE;
+    case ENOTEMPTY:     return ERROR_DIR_NOT_EMPTY;
+    case EEXIST:        return ERROR_ALREADY_EXISTS;
+    case ENAMETOOLONG:  return ERROR_FILENAME_EXCED_RANGE;
+  }
+
+  return ERROR_GEN_FAILURE;
+}
+
+static void SetSystemError()
+{
+  SetLastError(ConvertSystemError(errno));
+}
+
+// The descriptor of a handle, or -1 and ERROR_INVALID_HANDLE
+
+static int GetDescriptor(const void* handle)
+{
+  intptr_t value = (intptr_t)handle - HANDLE_BASE;
+
+  if ((value >= 0) &&
+      (value <= INT_MAX))
+    return (int)value;
+
+  SetLastError(ERROR_INVALID_HANDLE);
+  return -1;
+}
+
+static void* MakeFileHandle(int descriptor)
+{
+  return (void*)((intptr_t)descriptor + HANDLE_BASE);
+}
+
+static void* StandardHandles[3] =
+{
+  (void*)(intptr_t)(HANDLE_BASE + STDIN_FILENO),
+  (void*)(intptr_t)(HANDLE_BASE + STDOUT_FILENO),
+  (void*)(intptr_t)(HANDLE_BASE + STDERR_FILENO)
+};
+
+static void* LIBRARY_ABI GetStdHandle(uint32_t number)
+{
+  // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE and STD_ERROR_HANDLE are -10, -11 and -12
+  uint32_t index = STD_INPUT_HANDLE - number;
+
+  if (index < 3)
+    return __atomic_load_n(&StandardHandles[index], __ATOMIC_RELAXED);
+
+  SetLastError(ERROR_INVALID_HANDLE);
+  return INVALID_HANDLE_VALUE;
+}
+
+static int32_t LIBRARY_ABI SetStdHandle(uint32_t number, void* handle)
+{
+  uint32_t index = STD_INPUT_HANDLE - number;
+
+  if (index < 3)
+  {
+    __atomic_store_n(&StandardHandles[index], handle, __ATOMIC_RELAXED);
+    return 1;
+  }
+
+  SetLastError(ERROR_INVALID_HANDLE);
+  return 0;
+}
+
+static uint32_t LIBRARY_ABI GetFileType(void* handle)
+{
+  struct stat status;
+  int descriptor;
+
+  if ((descriptor = GetDescriptor(handle)) < 0)
+    return FILE_TYPE_UNKNOWN;
+
+  if (fstat(descriptor, &status) < 0)
+  {
+    SetSystemError();
+    return FILE_TYPE_UNKNOWN;
+  }
+
+  if (S_ISREG(status.st_mode) || S_ISDIR(status.st_mode))
+    return FILE_TYPE_DISK;
+  if (S_ISCHR(status.st_mode))
+    return FILE_TYPE_CHAR;
+  if (S_ISFIFO(status.st_mode) || S_ISSOCK(status.st_mode))
+    return FILE_TYPE_PIPE;
+
+  return FILE_TYPE_UNKNOWN;
+}
+
+static uint32_t LIBRARY_ABI SetHandleCount(uint32_t count)
+{
+  return count;
+}
+
+// A name of Linux in a buffer of PATH_MAX: \ is /. Names of devices are for opening alone: NUL opens /dev/null, the
+// names of the console are not found, and other functions refuse them, so DeleteFileW(L"NUL") leaves /dev/null
+
+static int AdjustFileName(char* name, int opening)
+{
+  char* character;
+
+  for (character = name; *character != '\0'; character ++)
+    if (*character == '\\')
+      *character = '/';
+
+  if ((opening != 0) &&
+      (strcasecmp(name, "NUL") == 0))
+  {
+    strcpy(name, "/dev/null");
+    return 0;
+  }
+
+  if ((strcasecmp(name, "NUL") == 0) ||
+      (strcasecmp(name, "CON") == 0) ||
+      (strcasecmp(name, "CONIN$") == 0) ||
+      (strcasecmp(name, "CONOUT$") == 0))
+  {
+    SetLastError((opening != 0) ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED);
+    return -1;
+  }
+
+  return 0;
+}
+
+static int ConvertFileName(const uint16_t* name, char* buffer, int opening)
+{
+  if (name == NULL)
+  {
+    SetLastError(ERROR_PATH_NOT_FOUND);
+    return -1;
+  }
+
+  if (WideCharToMultiByte(CP_UTF8, 0, name, -1, buffer, PATH_MAX, NULL, NULL) == 0)
+  {
+    SetLastError(ERROR_FILENAME_EXCED_RANGE);
+    return -1;
+  }
+
+  return AdjustFileName(buffer, opening);
+}
+
+// EBADF of an open descriptor is a handle without the access (O_PATH, or the other direction), as in Windows
+
+static void SetTransferError(int descriptor)
+{
+  if ((errno == EBADF) &&
+      (fcntl(descriptor, F_GETFD) >= 0))
+    SetLastError(ERROR_ACCESS_DENIED);
+  else
+    SetSystemError();
+}
+
+static void* LIBRARY_ABI CreateFileW(const uint16_t* name, uint32_t access, uint32_t share, void* security, uint32_t disposition, uint32_t flags, void* model)
+{
+  // O_ flags of CREATE_NEW, CREATE_ALWAYS, OPEN_EXISTING, OPEN_ALWAYS and TRUNCATE_EXISTING
+  static const int creations[] = { 0, O_CREAT | O_EXCL, O_CREAT | O_TRUNC, 0, O_CREAT, O_TRUNC };
+
+  char path[PATH_MAX];
+  struct stat status;
+  mode_t permissions;
+  uint32_t reading;
+  uint32_t writing;
+  int descriptor;
+  int creation;
+  int existed;
+  int mode;
+
+  if ((disposition < CREATE_NEW) ||
+      (disposition > TRUNCATE_EXISTING) ||
+      ((flags & (FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE)) != 0) ||
+      ((disposition == TRUNCATE_EXISTING) && ((access & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA)) == 0)))
+  {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return INVALID_HANDLE_VALUE;
+  }
+
+  if (ConvertFileName(name, path, 1) < 0)
+    return INVALID_HANDLE_VALUE;
+
+  reading  = access & (GENERIC_READ | GENERIC_ALL | FILE_READ_DATA);
+  writing  = access & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA);
+  creation = creations[disposition];
+
+  // No access to the data (attributes alone) is O_PATH, which reads and writes nothing; O_PATH does not create, so a
+  // file created without such access is opened for reading
+  if (writing != 0)
+    mode = (reading != 0) ? O_RDWR : O_WRONLY;
+  else if ((reading != 0) || (creation != 0))
+    mode = O_RDONLY;
+  else
+    mode = O_PATH;
+
+  mode |= O_CLOEXEC;
+
+  // FILE_APPEND_DATA without FILE_WRITE_DATA writes at the end alone
+  if (writing == FILE_APPEND_DATA)
+    mode |= O_APPEND;
+
+  permissions = ((flags & FILE_ATTRIBUTE_READONLY) != 0) ? 0444 : 0666;
+  existed     = 0;
+
+  if ((creation & (O_CREAT | O_EXCL)) == O_CREAT)
+  {
+    // CREATE_ALWAYS and OPEN_ALWAYS tell whether the file was there: created exclusively first
+    descriptor = open(path, mode | O_CREAT | O_EXCL, permissions);
+
+    if ((descriptor < 0) &&
+        (errno == EEXIST))
+    {
+      descriptor = open(path, mode | creation, permissions);
+      existed    = 1;
+    }
+  }
+  else
+  {
+    descriptor = open(path, mode | creation, permissions);
+  }
+
+  if (descriptor < 0)
+  {
+    SetLastError((errno == EEXIST) ? ERROR_FILE_EXISTS : ConvertSystemError(errno));
+    return INVALID_HANDLE_VALUE;
+  }
+
+  if ((fstat(descriptor, &status) == 0) &&
+      (S_ISDIR(status.st_mode)) &&
+      ((flags & FILE_FLAG_BACKUP_SEMANTICS) == 0))
+  {
+    // A directory opens with FILE_FLAG_BACKUP_SEMANTICS
+    close(descriptor);
+    SetLastError(ERROR_ACCESS_DENIED);
+    return INVALID_HANDLE_VALUE;
+  }
+
+  SetLastError(existed ? ERROR_ALREADY_EXISTS : 0);
+  return MakeFileHandle(descriptor);
+}
+
+static int32_t LIBRARY_ABI ReadFile(void* handle, void* data, uint32_t length, uint32_t* count, void* overlapped)
+{
+  ssize_t result;
+  int descriptor;
+
+  if (count != NULL)
+    *count = 0;
+
+  if ((descriptor = GetDescriptor(handle)) < 0)
+    return 0;
+
+  if (overlapped != NULL)
+  {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return 0;
+  }
+
+  // The end of a pipe is TRUE and 0 bytes here, FALSE and ERROR_BROKEN_PIPE in Windows; the CRT takes both as the end
+  do
+    result = read(descriptor, data, length);
+  while ((result < 0) &&
+         (errno == EINTR));
+
+  if (result < 0)
+  {
+    SetTransferError(descriptor);
+    return 0;
+  }
+
+  if (count != NULL)
+    *count = (uint32_t)result;
+
+  return 1;
+}
+
+static int32_t LIBRARY_ABI WriteFile(void* handle, const void* data, uint32_t length, uint32_t* written, void* overlapped)
+{
+  ssize_t result;
+  uint32_t count;
+  int descriptor;
+
+  if (written != NULL)
+    *written = 0;
+
+  if ((descriptor = GetDescriptor(handle)) < 0)
+    return 0;
+
+  if (overlapped != NULL)
+  {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return 0;
+  }
+
+  // All of it, as a synchronous WriteFile() of Windows writes; a write of 0 bytes still checks the descriptor
+  count = 0;
+
+  for (;;)
+  {
+    result = write(descriptor, (const uint8_t*)data + count, length - count);
+
+    if ((result < 0) &&
+        (errno == EINTR))
+      continue;
+
+    if (result > 0)
+      count += (uint32_t)result;
+
+    if ((result <= 0) ||
+        (count >= length))
+      break;
+  }
+
+  if (written != NULL)
+    *written = count;
+
+  // Bytes written are a success with their count, so a caller does not write them again; so is a full pipe of
+  // O_NONBLOCK (EAGAIN), as a pipe of PIPE_NOWAIT in Windows
+  if ((result < 0) &&
+      (count == 0) &&
+      (errno != EAGAIN))
+  {
+    SetTransferError(descriptor);
+    return 0;
+  }
+
+  return 1;
+}
+
+static int32_t LIBRARY_ABI SetFilePointerEx(void* handle, int64_t distance, int64_t* position, uint32_t method)
+{
+  off_t offset;
+  int descriptor;
+
+  if ((descriptor = GetDescriptor(handle)) < 0)
+    return 0;
+
+  // FILE_BEGIN, FILE_CURRENT and FILE_END are SEEK_SET, SEEK_CUR and SEEK_END
+  if (method > SEEK_END)
+  {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return 0;
+  }
+
+  if ((offset = lseek(descriptor, distance, (int)method)) < 0)
+  {
+    SetLastError((errno == EINVAL) ? ERROR_NEGATIVE_SEEK : ConvertSystemError(errno));
+    return 0;
+  }
+
+  if (position != NULL)
+    *position = offset;
+
+  return 1;
+}
+
+static int32_t LIBRARY_ABI SetEndOfFile(void* handle)
+{
+  off_t offset;
+  int descriptor;
+
+  if ((descriptor = GetDescriptor(handle)) < 0)
+    return 0;
+
+  if (((offset = lseek(descriptor, 0, SEEK_CUR)) < 0) ||
+      (ftruncate(descriptor, offset) < 0))
+  {
+    SetSystemError();
+    return 0;
+  }
+
+  return 1;
+}
+
+static int32_t LIBRARY_ABI FlushFileBuffers(void* handle)
+{
+  int descriptor;
+
+  if ((descriptor = GetDescriptor(handle)) < 0)
+    return 0;
+
+  // Pipes and terminals have nothing to write out (EINVAL)
+  if ((fsync(descriptor) < 0) &&
+      (errno != EINVAL))
+  {
+    SetSystemError();
+    return 0;
+  }
+
+  return 1;
+}
+
+static int32_t LIBRARY_ABI CloseHandle(void* handle)
+{
+  int descriptor;
+
+  if (handle == GetCurrentProcess())
+    return 1;
+
+  if ((descriptor = GetDescriptor(handle)) < 0)
+    return 0;
+
+  // Linux frees the descriptor even when close() is interrupted
+  if ((close(descriptor) < 0) &&
+      (errno != EINTR))
+  {
+    SetSystemError();
+    return 0;
+  }
+
+  return 1;
+}
+
+static int32_t LIBRARY_ABI DeleteFileW(const uint16_t* name)
+{
+  char path[PATH_MAX];
+
+  if (ConvertFileName(name, path, 0) < 0)
+    return 0;
+
+  // A directory is EISDIR, ERROR_ACCESS_DENIED as in Windows
+  if (unlink(path) < 0)
+  {
+    SetSystemError();
+    return 0;
+  }
+
+  return 1;
+}
+
+static int32_t LIBRARY_ABI MoveFileExW(const uint16_t* from, const uint16_t* to, uint32_t flags)
+{
+  char source[PATH_MAX];
+  char target[PATH_MAX];
+  long result;
+  int error;
+
+  if ((to == NULL) ||
+      ((flags & MOVEFILE_DELAY_UNTIL_REBOOT) != 0))
+  {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return 0;
+  }
+
+  if ((ConvertFileName(from, source, 0) < 0) ||
+      (ConvertFileName(to, target, 0) < 0))
+    return 0;
+
+  if ((flags & MOVEFILE_REPLACE_EXISTING) != 0)
+  {
+    result = rename(source, target);
+  }
+  else if (((result = syscall(SYS_renameat2, (long)AT_FDCWD, source, (long)AT_FDCWD, target, (long)RENAME_NOREPLACE)) < 0) &&
+           ((errno == EINVAL) || (errno == ENOSYS)))
+  {
+    // A file system or a kernel without RENAME_NOREPLACE: a link fails on an existing target as atomically, then the
+    // source goes (a directory has no links: EPERM, ERROR_ACCESS_DENIED)
+    if (((result = link(source, target)) == 0) &&
+        (unlink(source) < 0))
+    {
+      error  = errno;
+      result = -1;
+      unlink(target);
+      errno  = error;
+    }
+  }
+
+  // EXDEV is ERROR_NOT_SAME_DEVICE: MOVEFILE_COPY_ALLOWED does not copy a file to another file system here
+  if (result < 0)
+  {
+    SetSystemError();
+    return 0;
+  }
+
+  return 1;
+}
+
+// Searches of FindFirstFileExA(): a directory read for the names the last part of the pattern matches, as Windows
+// matches them: in the ANSI page, one character a byte, * and ? with no case of Latin-1, and a pattern that ends with
+// .* also without it (*.* is any name). WIN32_FIND_DATAA of x64 is 320 bytes: the attributes, three FILETIMEs
+// (creation, access, write; Linux has no time of creation, the time of the last write stands for it), the size in two
+// halves (high first), two reserved words, the name (260) and the short name (14), which stays empty.
+// A handle is a search in the list of open ones: another value, a closed search included, is ERROR_INVALID_HANDLE. The
+// lock of the list is held while a search reads its directory, so FindClose() does not free it under FindNextFileA()
+
+#define FIND_DATA_SIZE               320
+#define FIND_DATA_NAME               44
+#define FIND_DATA_NAME_SIZE          260
+#define FIND_EX_INFO_BASIC           1
+#define FIND_EX_SEARCH_LIMIT_TO_DEVICES  2
+
+struct FileSearch
+{
+  struct FileSearch* next;
+  DIR* directory;
+  char pattern[PATH_MAX];
+  char stem[PATH_MAX];
+};
+
+static pthread_mutex_t SearchLock = PTHREAD_MUTEX_INITIALIZER;
+static struct FileSearch* Searches = NULL;
+
+static int MatchFileName(const char* pattern, const char* name)
+{
+  const char* star   = NULL;
+  const char* resume = NULL;
+
+  while (*name != '\0')
+  {
+    if ((*pattern == '?') ||
+        ((*pattern != '*') && (*pattern != '\0') &&
+         (MapCharacter((uint8_t)*pattern, LCMAP_LOWERCASE) == MapCharacter((uint8_t)*name, LCMAP_LOWERCASE))))
+    {
+      pattern ++;
+      name ++;
+    }
+    else if (*pattern == '*')
+    {
+      star   = pattern ++;
+      resume = name;
+    }
+    else if (star != NULL)
+    {
+      pattern = star + 1;
+      name    = ++ resume;
+    }
+    else
+    {
+      return 0;
+    }
+  }
+
+  while (*pattern == '*')
+    pattern ++;
+
+  return *pattern == '\0';
+}
+
+// A name from one code page to another (CP_ACP and CP_UTF8) through UTF-16, in a buffer of size bytes
+
+static int ConvertCodePage(uint32_t from, uint32_t to, const char* name, char* buffer, int32_t size)
+{
+  uint16_t wide[PATH_MAX];
+  int32_t length;
+
+  if (((length = MultiByteToWideChar(from, 0, (const uint8_t*)name, -1, wide, PATH_MAX)) == 0) ||
+      (WideCharToMultiByte(to, 0, wide, length, buffer, size, NULL, NULL) == 0))
+  {
+    SetLastError(ERROR_FILENAME_EXCED_RANGE);
+    return -1;
+  }
+
+  return 0;
+}
+
+static int FindNextMatch(struct FileSearch* search, uint8_t* data)
+{
+  char name[FIND_DATA_NAME_SIZE];
+  struct dirent* entry;
+  struct stat status;
+  uint32_t attributes;
+  uint64_t value;
+
+  while ((entry = readdir(search->directory)) != NULL)
+  {
+    if (ConvertCodePage(CP_UTF8, 0, entry->d_name, name, sizeof(name)) < 0)
+      continue;
+
+    if ((MatchFileName(search->pattern, name) == 0) &&
+        ((search->stem[0] == '\0') || (MatchFileName(search->stem, name) == 0)))
+      continue;
+
+    if ((fstatat(dirfd(search->directory), entry->d_name, &status, 0) < 0) &&
+        (fstatat(dirfd(search->directory), entry->d_name, &status, AT_SYMLINK_NOFOLLOW) < 0))
+      continue;
+
+    attributes = S_ISDIR(status.st_mode) ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE;
+
+    if ((status.st_mode & S_IWUSR) == 0)
+      attributes |= FILE_ATTRIBUTE_READONLY;
+
+    if ((entry->d_name[0] == '.') &&
+        (strcmp(entry->d_name, ".") != 0) &&
+        (strcmp(entry->d_name, "..") != 0))
+      attributes |= FILE_ATTRIBUTE_HIDDEN;
+
+    memset(data, 0, FIND_DATA_SIZE);
+    memcpy(data + FIND_DATA_NAME, name, strlen(name) + 1);
+    *(uint32_t*)data = attributes;
+    value = ConvertFileTime(&status.st_mtim);
+    memcpy(data + 4, &value, sizeof(value));
+    value = ConvertFileTime(&status.st_atim);
+    memcpy(data + 12, &value, sizeof(value));
+    value = ConvertFileTime(&status.st_mtim);
+    memcpy(data + 20, &value, sizeof(value));
+    value = S_ISDIR(status.st_mode) ? 0 : (uint64_t)status.st_size;
+    *(uint32_t*)(data + 28) = (uint32_t)(value >> 32);
+    *(uint32_t*)(data + 32) = (uint32_t)value;
+    return 1;
+  }
+
+  return 0;
+}
+
+static void* LIBRARY_ABI FindFirstFileExA(const char* name, uint32_t level, uint8_t* data, uint32_t operation, void* filter, uint32_t flags)
+{
+  struct FileSearch* search;
+  const char* character;
+  const char* pattern;
+  char directory[PATH_MAX];
+  char path[PATH_MAX];
+  size_t length;
+
+  if ((name == NULL) ||
+      (data == NULL) ||
+      (level > FIND_EX_INFO_BASIC) ||
+      (operation >= FIND_EX_SEARCH_LIMIT_TO_DEVICES) ||
+      (filter != NULL))
+  {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return INVALID_HANDLE_VALUE;
+  }
+
+  // The pattern stays in the ANSI page, the directory goes to UTF-8 without its last separator (but for the root)
+  for (character = name, pattern = name; *character != '\0'; character ++)
+    if ((*character == '\\') || (*character == '/'))
+      pattern = character + 1;
+
+  length = (size_t)(pattern - name);
+  length = (length > 1) ? (length - 1) : length;
+
+  if ((length >= sizeof(directory)) ||
+      (strlen(pattern) >= sizeof(search->pattern)))
+  {
+    SetLastError(ERROR_FILENAME_EXCED_RANGE);
+    return INVALID_HANDLE_VALUE;
+  }
+
+  memcpy(directory, name, length);
+  directory[length] = '\0';
+
+  if ((ConvertCodePage(0, CP_UTF8, (length == 0) ? "." : directory, path, sizeof(path)) < 0) ||
+      (AdjustFileName(path, 0) < 0))
+    return INVALID_HANDLE_VALUE;
+
+  if ((search = calloc(1, sizeof(struct FileSearch))) == NULL)
+  {
+    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+    return INVALID_HANDLE_VALUE;
+  }
+
+  strcpy(search->pattern, pattern);
+  length = strlen(pattern);
+
+  if ((length >= 2) &&
+      (strcmp(pattern + length - 2, ".*") == 0))
+    memcpy(search->stem, pattern, length - 2);
+
+  if ((search->directory = opendir(path)) == NULL)
+  {
+    SetLastError(((errno == ENOENT) || (errno == ENOTDIR)) ? ERROR_PATH_NOT_FOUND : ConvertSystemError(errno));
+    free(search);
+    return INVALID_HANDLE_VALUE;
+  }
+
+  if (FindNextMatch(search, data) == 0)
+  {
+    closedir(search->directory);
+    free(search);
+    SetLastError(ERROR_FILE_NOT_FOUND);
+    return INVALID_HANDLE_VALUE;
+  }
+
+  pthread_mutex_lock(&SearchLock);
+  search->next = Searches;
+  Searches     = search;
+  pthread_mutex_unlock(&SearchLock);
+  return search;
+}
+
+// Under the lock: the link to a search in the list, to NULL when the handle is not there
+
+static struct FileSearch** FindSearchLink(void* handle)
+{
+  struct FileSearch** link;
+
+  for (link = &Searches; (*link != NULL) && (*link != handle); link = &(*link)->next);
+  return link;
+}
+
+static int32_t LIBRARY_ABI FindNextFileA(void* handle, uint8_t* data)
+{
+  struct FileSearch* search;
+  int found;
+
+  pthread_mutex_lock(&SearchLock);
+  search = *FindSearchLink(handle);
+  found  = (search != NULL) ? FindNextMatch(search, data) : -1;
+  pthread_mutex_unlock(&SearchLock);
+
+  if (found <= 0)
+  {
+    SetLastError((found < 0) ? ERROR_INVALID_HANDLE : ERROR_NO_MORE_FILES);
+    return 0;
+  }
+
+  return 1;
+}
+
+static int32_t LIBRARY_ABI FindClose(void* handle)
+{
+  struct FileSearch** link;
+  struct FileSearch* search;
+
+  pthread_mutex_lock(&SearchLock);
+  link = FindSearchLink(handle);
+
+  if ((search = *link) != NULL)
+    *link = search->next;
+
+  pthread_mutex_unlock(&SearchLock);
+
+  if (search == NULL)
+  {
+    SetLastError(ERROR_INVALID_HANDLE);
+    return 0;
+  }
+
+  closedir(search->directory);
+  free(search);
+  return 1;
+}
+
+// No console: GetConsoleMode() fails as for a handle that is no console, so the CRT writes and reads with WriteFile()
+// and ReadFile() and never comes to WriteConsoleW() and ReadConsoleW(); GetConsoleCP() fails as in a process
+// without a console
+
+static int32_t LIBRARY_ABI GetConsoleMode(void* handle, uint32_t* mode)
+{
+  SetLastError(ERROR_INVALID_HANDLE);
+  return 0;
+}
+
+static uint32_t LIBRARY_ABI GetConsoleCP()
+{
+  SetLastError(ERROR_INVALID_HANDLE);
+  return 0;
+}
+
+static int32_t LIBRARY_ABI WriteConsoleW(void* handle, const uint16_t* data, uint32_t length, uint32_t* written, void* reserved)
+{
+  if (written != NULL)
+    *written = 0;
+
+  SetLastError(ERROR_INVALID_HANDLE);
+  return 0;
+}
+
+static int32_t LIBRARY_ABI ReadConsoleW(void* handle, uint16_t* data, uint32_t length, uint32_t* count, void* control)
+{
+  if (count != NULL)
+    *count = 0;
+
+  SetLastError(ERROR_INVALID_HANDLE);
+  return 0;
+}
+
+// Features of the processor: what x86-64 always has, and the rest as the processor reports it. __fastfail() is not
+// here (PF_FASTFAIL_AVAILABLE is 0): it is int 0x29, a SIGSEGV on Linux; without it the CRT ends a failure through
+// TerminateProcess(), which reports and aborts
+
+#define PF_COMPARE_EXCHANGE_DOUBLE        2
+#define PF_MMX_INSTRUCTIONS_AVAILABLE     3
+#define PF_XMMI_INSTRUCTIONS_AVAILABLE    6
+#define PF_RDTSC_INSTRUCTION_AVAILABLE    8
+#define PF_PAE_ENABLED                    9
+#define PF_XMMI64_INSTRUCTIONS_AVAILABLE  10
+#define PF_NX_ENABLED                     12
+#define PF_SSE3_INSTRUCTIONS_AVAILABLE    13
+#define PF_COMPARE_EXCHANGE128            14
+#define PF_FASTFAIL_AVAILABLE             23
+#define PF_RDRAND_INSTRUCTION_AVAILABLE   28
+#define PF_RDTSCP_INSTRUCTION_AVAILABLE   32
+#define PF_SSSE3_INSTRUCTIONS_AVAILABLE   36
+#define PF_SSE4_1_INSTRUCTIONS_AVAILABLE  37
+#define PF_SSE4_2_INSTRUCTIONS_AVAILABLE  38
+#define PF_AVX_INSTRUCTIONS_AVAILABLE     39
+#define PF_AVX2_INSTRUCTIONS_AVAILABLE    40
+#define PF_AVX512F_INSTRUCTIONS_AVAILABLE 41
+#define CPUID_RDTSCP                      (1 << 27)  // EDX of 0x80000001, not in cpuid.h of GCC
+
+static int32_t LIBRARY_ABI IsProcessorFeaturePresent(uint32_t feature)
+{
+  uint32_t eax, ebx, ecx, edx;
+
+  switch (feature)
+  {
+    case PF_COMPARE_EXCHANGE_DOUBLE:
+    case PF_MMX_INSTRUCTIONS_AVAILABLE:
+    case PF_XMMI_INSTRUCTIONS_AVAILABLE:
+    case PF_RDTSC_INSTRUCTION_AVAILABLE:
+    case PF_PAE_ENABLED:
+    case PF_XMMI64_INSTRUCTIONS_AVAILABLE:
+    case PF_NX_ENABLED:                     return 1;
+    case PF_SSE3_INSTRUCTIONS_AVAILABLE:    return __builtin_cpu_supports("sse3") != 0;
+    case PF_SSSE3_INSTRUCTIONS_AVAILABLE:   return __builtin_cpu_supports("ssse3") != 0;
+    case PF_SSE4_1_INSTRUCTIONS_AVAILABLE:  return __builtin_cpu_supports("sse4.1") != 0;
+    case PF_SSE4_2_INSTRUCTIONS_AVAILABLE:  return __builtin_cpu_supports("sse4.2") != 0;
+    case PF_AVX_INSTRUCTIONS_AVAILABLE:     return __builtin_cpu_supports("avx") != 0;
+    case PF_AVX2_INSTRUCTIONS_AVAILABLE:    return __builtin_cpu_supports("avx2") != 0;
+    case PF_AVX512F_INSTRUCTIONS_AVAILABLE: return __builtin_cpu_supports("avx512f") != 0;
+    case PF_COMPARE_EXCHANGE128:            return (__get_cpuid(1, &eax, &ebx, &ecx, &edx) != 0) && ((ecx & bit_CMPXCHG16B) != 0);
+    case PF_RDRAND_INSTRUCTION_AVAILABLE:   return (__get_cpuid(1, &eax, &ebx, &ecx, &edx) != 0) && ((ecx & bit_RDRND) != 0);
+    case PF_RDTSCP_INSTRUCTION_AVAILABLE:   return (__get_cpuid(0x80000001, &eax, &ebx, &ecx, &edx) != 0) && ((edx & CPUID_RDTSCP) != 0);
+  }
+
+  return 0;
+}
+
 // Nothing outside refers to the table: the provider registers it when the object is loaded
 
 static const struct LibraryImport Kernel32Imports[] =
@@ -1191,6 +2065,7 @@ static const struct LibraryImport Kernel32Imports[] =
   LIBRARY_IMPORT(FlsFree),
   LIBRARY_IMPORT(GetModuleHandleA),
   LIBRARY_IMPORT(GetModuleHandleW),
+  LIBRARY_IMPORT(GetModuleHandleExW),
   LIBRARY_IMPORT(LoadLibraryExW),
   { "FreeLibrary", (void*)FreeKernel32Library },
   { "GetProcAddress", (void*)WinGetProcAddress },
@@ -1216,9 +2091,26 @@ static const struct LibraryImport Kernel32Imports[] =
   LIBRARY_IMPORT(InitializeSListHead),
   LIBRARY_IMPORT(InterlockedFlushSList),
   LIBRARY_IMPORT(GetStdHandle),
+  LIBRARY_IMPORT(SetStdHandle),
   LIBRARY_IMPORT(GetFileType),
   LIBRARY_IMPORT(SetHandleCount),
+  LIBRARY_IMPORT(CreateFileW),
+  LIBRARY_IMPORT(ReadFile),
   LIBRARY_IMPORT(WriteFile),
+  LIBRARY_IMPORT(SetFilePointerEx),
+  LIBRARY_IMPORT(SetEndOfFile),
+  LIBRARY_IMPORT(FlushFileBuffers),
+  LIBRARY_IMPORT(CloseHandle),
+  LIBRARY_IMPORT(DeleteFileW),
+  LIBRARY_IMPORT(MoveFileExW),
+  LIBRARY_IMPORT(FindFirstFileExA),
+  LIBRARY_IMPORT(FindNextFileA),
+  LIBRARY_IMPORT(FindClose),
+  LIBRARY_IMPORT(GetConsoleMode),
+  LIBRARY_IMPORT(GetConsoleCP),
+  LIBRARY_IMPORT(WriteConsoleW),
+  LIBRARY_IMPORT(ReadConsoleW),
+  LIBRARY_IMPORT(IsProcessorFeaturePresent),
   LIBRARY_IMPORT(GetACP),
   LIBRARY_IMPORT(GetOEMCP),
   LIBRARY_IMPORT(GetThreadLocale),

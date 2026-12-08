@@ -1,10 +1,23 @@
 // C++ exceptions inside a DLL for WineOracle.c, built twice: MinGW.dll by g++ of MinGW (__gxx_personality_seh0 of
 // libstdc++ and _GCC_specific_handler of libgcc, both linked statically) and MSVC.dll by clang-cl with the static CRT
 // of MSVC (/MT, __CxxFrameHandler3 of libvcruntime), each with the startup of its CRT (a static constructor). Every
-// scenario throws through two frames with destructors, which report to the host in the order they run
+// scenario throws through two frames with destructors, which report to the host in the order they run. MSVC.dll
+// also exports scenarios of stdio and files of its CRT and of searches of KERNEL32, which the host runs when it finds
+// them
+#define _CRT_SECURE_NO_WARNINGS  // fopen() of standard C, not fopen_s()
+
+#include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+
+#ifdef _MSC_VER
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#define NOGDI  // Escape() of GDI
+#include <windows.h>
+#endif
 
 typedef void (*TraceFunction)(int value);
 
@@ -115,3 +128,125 @@ extern "C" __declspec(dllexport) int EscapePlain(int value)
   ThrowPlain(value);
   return -1;
 }
+
+#ifdef _MSC_VER
+
+// Stdio and files of the static CRT of MSVC (the imports of msvcrt.dll of MinGW.dll come from a provider of what
+// WineOracle.c calls, so MinGW.dll goes without them): a line on stdout of the host in text mode, then a file written
+// in text mode (\n becomes \r\n) and read back in binary and in text mode, sought, told, appended, renamed onto an
+// existing name (EEXIST in Windows, unlike POSIX), renamed and removed. Every step traces a value
+
+extern "C" __declspec(dllexport) int PrintLine(int value)
+{
+  int length;
+
+  length = std::printf("  printed %d by the CRT, %.2f\n", value, value / 4.0);
+  std::fflush(stdout);
+  return length;
+}
+
+extern "C" __declspec(dllexport) int UseFiles(int value)
+{
+  std::FILE* file;
+  char line[64];
+  char data[64];
+  int count;
+
+  std::remove("Files.txt");
+  std::remove("Renamed.txt");
+
+  if ((file = std::fopen("Files.txt", "w")) == NULL)
+    return -1;
+  Trace(std::fprintf(file, "line %d\nline %d\n", value, value + 1));
+  Trace(std::fclose(file));
+
+  if ((file = std::fopen("Files.txt", "rb")) == NULL)
+    return -2;
+  count = (int)std::fread(data, 1, sizeof(data), file);
+  Trace(count);
+  Trace((count == 16) && (std::memcmp(data, "line 3\r\nline 4\r\n", 16) == 0));
+  Trace(std::fseek(file, -8, SEEK_END));
+  Trace((int)std::ftell(file));
+  std::fclose(file);
+
+  if ((file = std::fopen("Files.txt", "a")) == NULL)
+    return -3;
+  std::fputs("tail\n", file);
+  std::fclose(file);
+
+  if ((file = std::fopen("Files.txt", "r")) == NULL)
+    return -4;
+  std::fgets(line, sizeof(line), file);
+  Trace((int)std::ftell(file));
+  for (count = 1; std::fgets(line, sizeof(line), file) != NULL; count ++);
+  Trace(count);
+  Trace((int)std::strlen(line));
+  std::fclose(file);
+
+  if ((file = std::fopen("Renamed.txt", "wb")) != NULL)
+    std::fclose(file);
+  Trace((std::rename("Files.txt", "Renamed.txt") != 0) ? errno : 0);
+  Trace(std::remove("Renamed.txt"));
+  Trace(std::rename("Files.txt", "Renamed.txt"));
+  Trace(((file = std::fopen("Files.txt", "r")) == NULL) ? errno : -1);
+  Trace(std::remove("Renamed.txt"));
+  Trace((std::remove("Renamed.txt") != 0) ? errno : 0);
+  return value + 7;
+}
+
+// Searches of KERNEL32 called directly: * and ? without case, a trailing .* that also matches no extension, the name
+// as it is on the disk, the errors of a pattern that matches nothing and of a directory that is not there; the module
+// of an address in the DLL
+
+static int CountSearchMatches(const char* pattern, char* name, int* attributes)
+{
+  WIN32_FIND_DATAA data;
+  HANDLE search;
+  int count;
+
+  if ((search = FindFirstFileExA(pattern, FindExInfoBasic, &data, FindExSearchNameMatch, NULL, 0)) == INVALID_HANDLE_VALUE)
+    return -(int)GetLastError();
+
+  std::strcpy(name, data.cFileName);
+  *attributes = (int)data.dwFileAttributes;
+
+  for (count = 1; FindNextFileA(search, &data); count ++);
+
+  count = (GetLastError() == ERROR_NO_MORE_FILES) ? count : -1000;
+  FindClose(search);
+  return count;
+}
+
+extern "C" IMAGE_DOS_HEADER __ImageBase;
+
+extern "C" __declspec(dllexport) int SearchFiles(int value)
+{
+  static const char* names[] = { "Search1.txt", "Search2.TXT", "Search3", NULL };
+
+  char name[MAX_PATH];
+  const char** file;
+  HMODULE module;
+  int attributes;
+  std::FILE* stream;
+
+  for (file = names; *file != NULL; file ++)
+    if ((stream = std::fopen(*file, "wb")) != NULL)
+      std::fclose(stream);
+
+  Trace(CountSearchMatches("Search*.txt", name, &attributes));
+  Trace(CountSearchMatches("Search*.*", name, &attributes));
+  Trace(CountSearchMatches("search?.TXT", name, &attributes));
+  Trace(CountSearchMatches("SEARCH3", name, &attributes));
+  Trace((std::strcmp(name, "Search3") == 0) ? attributes : -1);
+  Trace(CountSearchMatches("Search*.none", name, &attributes));
+  Trace(CountSearchMatches("None\\*", name, &attributes));
+  Trace(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR)&SearchFiles, &module) && (module == (HMODULE)&__ImageBase));
+
+  for (file = names; *file != NULL; file ++)
+    std::remove(*file);
+
+  return value + 8;
+}
+
+#endif

@@ -33,7 +33,7 @@ static const char* CategoryNames[CATEGORY_COUNT] =
   "dynamic CRT (beyond the line: Wine)",
   "Windows subsystems (beyond the line: Wine)",
   "exceptions and unwinding (Loader/Exception.c provides them: link its object)",
-  "files, consoles, registry (beyond the line: Wine, unless a few are worth a provider)",
+  "files past stdio, consoles, registry (beyond the line: Wine, unless a few are worth a provider)",
   "missing in providers (can be added to Kernel32.c or a provider of its own)"
 };
 

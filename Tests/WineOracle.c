@@ -2,8 +2,8 @@
 // at every instruction of X.dll and Y.dll, RtlCaptureContext() and RtlRestoreContext(), the filter of
 // SetUnhandledExceptionFilter(), a DLL with __try/__except/__finally built by clang (WineSEH.c) and a DLL with C++
 // exceptions (WineCxx.cpp) built by MinGW g++ (MinGW.dll, imports msvcrt.dll from a provider here) and by clang-cl with
-// the static CRT of MSVC (MSVC.dll), written as a protocol: addresses relative to the images, frames relative to the
-// first frame of a scenario. The same source is built for Linux against LoadLibrary with Exception.c, and with mingw
+// the static CRT of MSVC (MSVC.dll, which also runs stdio and files of its CRT and searches of KERNEL32), written as a
+// protocol: addresses relative to the images, frames relative to the first frame of a scenario. The same source is built for Linux against LoadLibrary with Exception.c, and with mingw
 // as TEST.dll for Wine, which Y.dll imports (WineRunner.c calls Run, WineGuard.S is the guard of the host there).
 // WineOracle.py runs both and compares.
 //
@@ -1068,17 +1068,24 @@ static char CxxReference[1024];
 static int CxxRuns;
 static int CxxDifferences;
 
-// The results and destructors of all calls in one line, to compare runs in threads and on a stack of the loader
+// The results and destructors (or traces) of calls in one line, to compare runs in threads and on a stack of the
+// loader; a call the DLL does not export is left out
 
-static void DescribeCxxCalls(char* text, size_t size)
+static void DescribeCxxCalls(const char** names, char* text, size_t size)
 {
+  ValueFunction function;
   const char** name;
   size_t length = 0;
   int index;
 
-  for (name = CxxCalls; (*name != NULL) && (length < size); name ++)
+  text[0] = '\0';
+
+  for (name = names; (*name != NULL) && (length < size); name ++)
   {
-    length += snprintf(text + length, size - length, "%d", ((ValueFunction)FindCxxSymbol(CxxModule, *name))(3));
+    if ((function = (ValueFunction)FindCxxSymbol(CxxModule, *name)) == NULL)
+      continue;
+
+    length += snprintf(text + length, size - length, "%d", function(3));
     for (index = 0; (index < NoteCount) && (length < size); index ++)
       length += snprintf(text + length, size - length, " %d", Notes[index]);
     if (length < size)
@@ -1094,7 +1101,7 @@ static int CompareCxxRuns(int count)
 
   for (index = 0; index < count; index ++)
   {
-    DescribeCxxCalls(text, sizeof(text));
+    DescribeCxxCalls(CxxCalls, text, sizeof(text));
     __atomic_fetch_add(&CxxRuns, 1, __ATOMIC_RELAXED);
     if (strcmp(text, CxxReference) != 0)
       __atomic_fetch_add(&CxxDifferences, 1, __ATOMIC_RELAXED);
@@ -1138,9 +1145,22 @@ static void CompareCxxRunsInThreads()
   pthread_join(thread, NULL);
 }
 
+// Files too, in one thread: the runs in threads would share the names of their files
+
+static const char* FileCalls[] = { "UseFiles", "SearchFiles", NULL };
+static char FileReference[1024];
+
 static uintptr_t CompareCxxRunsOnLibraryStack(va_list arguments)
 {
-  return CompareCxxRuns(10);
+  char text[1024];
+
+  CompareCxxRuns(10);
+  DescribeCxxCalls(FileCalls, text, sizeof(text));
+
+  if (strcmp(text, FileReference) != 0)
+    __atomic_fetch_add(&CxxDifferences, 1, __ATOMIC_RELAXED);
+
+  return 0;
 }
 
 #endif
@@ -1153,6 +1173,7 @@ static int RunCxxScenarios(const char* directory, const char* file)
   typedef void (ABI *SetTraceFunction)(void (ABI *function)(int value));
 
   struct Caught caught;
+  ValueFunction print;
   const char** name;
   char path[4096];
   int64_t result;
@@ -1176,9 +1197,10 @@ static int RunCxxScenarios(const char* directory, const char* file)
     PutNotes();
   }
 
-  DescribeCxxCalls(CxxReference, sizeof(CxxReference));
+  DescribeCxxCalls(CxxCalls, CxxReference, sizeof(CxxReference));
 
 #ifndef ORACLE_WINDOWS
+  DescribeCxxCalls(FileCalls, FileReference, sizeof(FileReference));
   MakeLibraryCall(CompareCxxRunsOnLibraryStack);
   Put("== library stack: %s\n", (CxxDifferences == 0) ? "the same" : "different");
   CxxRuns        = 0;
@@ -1197,6 +1219,17 @@ static int RunCxxScenarios(const char* directory, const char* file)
     Put("  %s under a guard result=%d", *name, (int)result);
     if (caught.taken)
       Put(" taken code=%x flags=%x params=%u", caught.code, caught.flags, caught.count);
+    PutNotes();
+  }
+
+  // Stdio and files of the CRT and searches of KERNEL32, in MSVC.dll alone: the line it prints comes before the length
+  // printf() returns
+  if ((print = (ValueFunction)FindCxxSymbol(module, "PrintLine")) != NULL)
+  {
+    Put("  PrintLine %d\n", print(3));
+    Put("  UseFiles %d", ((ValueFunction)FindCxxSymbol(module, "UseFiles"))(3));
+    PutNotes();
+    Put("  SearchFiles %d", ((ValueFunction)FindCxxSymbol(module, "SearchFiles"))(3));
     PutNotes();
   }
 

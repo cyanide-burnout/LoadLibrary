@@ -32,7 +32,8 @@ TIMEOUT = 300
 PROTOCOL = re.compile(r'^(== |    frame=|  (note|filter|relayfilter|finally|handler|guard|inner guard|result|toplevel|'
                       r'raise|unwind|escaped|top level|CatchCode|FilterCode|ContinueCode|TraceFinally|FilterOther|'
                       r'plain|longjump|header|data of the host|constructed|Catch|Rethrow|Replace|'
-                      r'SkipMismatch|CatchInDestructor|CatchOutOfRange|EscapePlain|Escape|threads|cannot load|[XY]\+[0-9a-f]+ ))')
+                      r'SkipMismatch|CatchInDestructor|CatchOutOfRange|EscapePlain|Escape|threads|cannot load|'
+                      r'printed|PrintLine|UseFiles|SearchFiles|[XY]\+[0-9a-f]+ ))')
 CODE     = re.compile(r'^(e0000[0-9a-f]{3}|c0000025)$')
 RESULT   = re.compile(r'^(.*(?:result[ =]|CatchCode ))([0-9a-f]+)$')
 ORDER    = re.compile(r'^(  TraceFinally \d+: .*) ([0-9]+)$')

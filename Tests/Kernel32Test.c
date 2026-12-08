@@ -1,7 +1,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <pthread.h>
+#include <sys/stat.h>
 
 #include "LoadLibrary.h"
 
@@ -97,6 +99,39 @@ static void* HoldingThread(void* argument)
   Seen[1] = FlsGet(FlsIndex);
   pthread_barrier_wait(&Barrier);                              // read
   return NULL;
+}
+
+// Searches: the number of names a pattern matches, the data of the one named wanted
+
+static void* (LIBRARY_ABI *SearchOpener)(const char*, uint32_t, uint8_t*, uint32_t, void*, uint32_t);
+static int32_t (LIBRARY_ABI *SearchAdvancer)(void*, uint8_t*);
+static int32_t (LIBRARY_ABI *SearchCloser)(void*);
+
+static int CountFileMatches(const char* directory, const char* pattern, const char* wanted, uint8_t* found)
+{
+  uint8_t data[320];
+  char path[256];
+  void* search;
+  int count;
+
+  snprintf(path, sizeof(path), "%s\\%s", directory, pattern);
+  memset(found, 0, 320);
+
+  if ((search = SearchOpener(path, 0, data, 0, NULL, 0)) == (void*)(intptr_t)-1)
+    return -1;
+
+  count = 0;
+
+  do
+  {
+    if (strcmp((char*)data + 44, wanted) == 0)
+      memcpy(found, data, 320);
+    count ++;
+  }
+  while (SearchAdvancer(search, data) == 1);
+
+  SearchCloser(search);
+  return count;
 }
 
 int main()
@@ -236,6 +271,15 @@ int main()
   CHECK(unloader(module) == 1);
   CHECK((unloader(&module) == 0) && (getError() == 6));               // ERROR_INVALID_HANDLE
 
+  // GetModuleHandleExW() by name and by an address, which is in no image here
+  int32_t (LIBRARY_ABI *moduleFinder)(uint32_t, const void*, const void**) = Find("GetModuleHandleExW");
+  const void* found;
+
+  WidenName("kernel32", name);
+  CHECK((moduleFinder(0, name, &found) == 1) && (found == module));
+  CHECK((moduleFinder(4, &found, &found) == 0) && (found == NULL) && (getError() == 126));
+  CHECK((moduleFinder(3, name, &found) == 0) && (getError() == 87));  // PIN with UNCHANGED_REFCOUNT
+
   // The command line in UTF-16 from the ANSI page, STARTUPINFOW without redirected handles
   const char* (LIBRARY_ABI *narrowReader)() = Find("GetCommandLineA");
   const uint16_t* (LIBRARY_ABI *wideReader)() = Find("GetCommandLineW");
@@ -269,6 +313,167 @@ int main()
   header[1] = (uintptr_t)entry;
   CHECK(listFlusher(header) == entry);
   CHECK((header[0] == (7ULL << 16)) && (header[1] == 0));
+
+  // Files: descriptors behind handles, names of UTF-16 with \ as /, the errors of Windows
+  void* (LIBRARY_ABI *fileCreator)(const uint16_t*, uint32_t, uint32_t, void*, uint32_t, uint32_t, void*) = Find("CreateFileW");
+  int32_t (LIBRARY_ABI *fileReader)(void*, void*, uint32_t, uint32_t*, void*) = Find("ReadFile");
+  int32_t (LIBRARY_ABI *fileWriter)(void*, const void*, uint32_t, uint32_t*, void*) = Find("WriteFile");
+  int32_t (LIBRARY_ABI *pointerSetter)(void*, int64_t, int64_t*, uint32_t) = Find("SetFilePointerEx");
+  int32_t (LIBRARY_ABI *endSetter)(void*) = Find("SetEndOfFile");
+  int32_t (LIBRARY_ABI *bufferFlusher)(void*) = Find("FlushFileBuffers");
+  int32_t (LIBRARY_ABI *handleCloser)(void*) = Find("CloseHandle");
+  int32_t (LIBRARY_ABI *fileDeleter)(const uint16_t*) = Find("DeleteFileW");
+  int32_t (LIBRARY_ABI *fileMover)(const uint16_t*, const uint16_t*, uint32_t) = Find("MoveFileExW");
+  uint32_t (LIBRARY_ABI *typeReader)(void*) = Find("GetFileType");
+  void* invalid = (void*)(intptr_t)-1;
+  char directory[] = "/tmp/kernel32-XXXXXX";
+  char path[256];
+  uint16_t fileName[256];
+  uint16_t otherName[256];
+  uint8_t data[320];
+  struct stat status;
+  uint32_t count;
+  int64_t position;
+  size_t length;
+  void* file;
+
+  CHECK(mkdtemp(directory) != NULL);
+  snprintf(path, sizeof(path), "%s\\File.txt", directory);
+  WidenName(path, fileName);
+  setError(1234);
+  file = fileCreator(fileName, 0x40000000, 0, NULL, 1, 0x80, NULL);                // GENERIC_WRITE, CREATE_NEW
+  CHECK((file != invalid) && (getError() == 0));
+  CHECK((fileWriter(file, "hello, world", 12, &count, NULL) == 1) && (count == 12));
+  CHECK(typeReader(file) == 1);                                                 // FILE_TYPE_DISK
+  CHECK((fileCreator(fileName, 0x40000000, 0, NULL, 1, 0, NULL) == invalid) && (getError() == 80));  // ERROR_FILE_EXISTS
+  CHECK(handleCloser(file) == 1);
+  CHECK((handleCloser(file) == 0) && (getError() == 6));
+  CHECK((fileWriter(file, "", 0, &count, NULL) == 0) && (getError() == 6));    // a closed descriptor, 0 bytes
+  CHECK((fileCreator(fileName, 0x40000000, 0, NULL, 2, 0x04000000, NULL) == invalid) && (getError() == 87));  // DELETE_ON_CLOSE
+  file = fileCreator(fileName, 0xc0000000, 3, NULL, 4, 0, NULL);                    // read and write, OPEN_ALWAYS
+  CHECK((file != invalid) && (getError() == 183));                              // ERROR_ALREADY_EXISTS
+  CHECK((pointerSetter(file, 0, &position, 2) == 1) && (position == 12));       // FILE_END
+  CHECK((pointerSetter(file, -20, &position, 1) == 0) && (getError() == 131));  // ERROR_NEGATIVE_SEEK
+  CHECK((pointerSetter(file, 5, NULL, 0) == 1) && (endSetter(file) == 1));
+  CHECK((pointerSetter(file, 0, &position, 2) == 1) && (position == 5));
+  CHECK(pointerSetter(file, 0, NULL, 0) == 1);
+  CHECK((fileReader(file, data, sizeof(data), &count, NULL) == 1) && (count == 5) && (memcmp(data, "hello", 5) == 0));
+  CHECK((fileReader(file, data, sizeof(data), &count, NULL) == 1) && (count == 0));
+  CHECK((fileReader(file, data, sizeof(data), &count, data) == 0) && (getError() == 87));  // no OVERLAPPED
+  CHECK((bufferFlusher(file) == 1) && (handleCloser(file) == 1));
+  file = fileCreator(fileName, 0, 3, NULL, 3, 0, NULL);                         // no access to the data: O_PATH
+  CHECK((file != invalid) && (typeReader(file) == 1));
+  CHECK((fileReader(file, data, sizeof(data), &count, NULL) == 0) && (getError() == 5));  // ERROR_ACCESS_DENIED
+  CHECK(handleCloser(file) == 1);
+  file = fileCreator(fileName, 0x40000000, 0, NULL, 3, 0, NULL);
+  CHECK((fileReader(file, data, sizeof(data), &count, NULL) == 0) && (getError() == 5));  // written alone
+  CHECK(handleCloser(file) == 1);
+  file = fileCreator(fileName, 4, 0, NULL, 3, 0, NULL);                             // FILE_APPEND_DATA, OPEN_EXISTING
+  CHECK((file != invalid) && (pointerSetter(file, 0, NULL, 0) == 1) && (fileWriter(file, "!", 1, &count, NULL) == 1));
+  CHECK(handleCloser(file) == 1);
+  snprintf(path, sizeof(path), "%s/File.txt", directory);
+  CHECK((stat(path, &status) == 0) && (status.st_size == 6));                  // at the end
+  file = fileCreator(fileName, 0x40000000, 0, NULL, 2, 0, NULL);                    // CREATE_ALWAYS
+  CHECK((file != invalid) && (getError() == 183) && (pointerSetter(file, 0, &position, 2) == 1) && (position == 0));
+  CHECK(handleCloser(file) == 1);
+
+  // MoveFileExW() replaces with MOVEFILE_REPLACE_EXISTING alone
+  snprintf(path, sizeof(path), "%s\\Other.txt", directory);
+  WidenName(path, otherName);
+  CHECK(fileMover(fileName, otherName, 2) == 1);                                        // MOVEFILE_COPY_ALLOWED
+  CHECK((fileCreator(fileName, 0x80000000, 1, NULL, 3, 0, NULL) == invalid) && (getError() == 2));  // ERROR_FILE_NOT_FOUND
+  file = fileCreator(fileName, 0x40000000, 0, NULL, 1, 0, NULL);
+  CHECK((file != invalid) && (handleCloser(file) == 1));
+  CHECK((fileMover(fileName, otherName, 0) == 0) && (getError() == 183));
+  CHECK(fileMover(fileName, otherName, 1) == 1);
+  CHECK(fileDeleter(otherName) == 1);
+  CHECK((fileDeleter(otherName) == 0) && (getError() == 2));
+  CHECK((fileMover(otherName, fileName, 4) == 0) && (getError() == 87));              // MOVEFILE_DELAY_UNTIL_REBOOT
+
+  // A directory takes FILE_FLAG_BACKUP_SEMANTICS and is not deleted as a file; NUL, no console
+  WidenName(directory, fileName);
+  CHECK((fileCreator(fileName, 0x80000000, 1, NULL, 3, 0, NULL) == invalid) && (getError() == 5));  // ERROR_ACCESS_DENIED
+  file = fileCreator(fileName, 0x80000000, 1, NULL, 3, 0x02000000, NULL);
+  CHECK((file != invalid) && (handleCloser(file) == 1));
+  CHECK((fileDeleter(fileName) == 0) && (getError() == 5));
+  WidenName("nul", fileName);
+  file = fileCreator(fileName, 0x40000000, 0, NULL, 3, 0, NULL);
+  CHECK((file != invalid) && (typeReader(file) == 2) && (fileWriter(file, "x", 1, &count, NULL) == 1));
+  CHECK(handleCloser(file) == 1);
+  CHECK((fileDeleter(fileName) == 0) && (getError() == 5));                    // NUL is for opening alone
+  CHECK((fileMover(otherName, fileName, 1) == 0) && (getError() == 5));
+  WidenName("CONOUT$", fileName);
+  CHECK((fileCreator(fileName, 0x40000000, 0, NULL, 3, 0, NULL) == invalid) && (getError() == 2));
+
+  // A name outside ASCII is UTF-8 on the disk and in the ANSI page in a search
+  snprintf(path, sizeof(path), "%s/", directory);
+  WidenName(path, fileName);
+  length = strlen(path);
+  memcpy(fileName + length, (const uint16_t[]) { 0xfc, '.', 't', 'x', 't', 0 }, 6 * sizeof(uint16_t));
+  file = fileCreator(fileName, 0x40000000, 0, NULL, 1, 0, NULL);
+  CHECK((file != invalid) && (handleCloser(file) == 1));
+  snprintf(path, sizeof(path), "%s/\xc3\xbc.txt", directory);
+  CHECK(stat(path, &status) == 0);
+  snprintf(path, sizeof(path), "%s/Data.bin", directory);
+  WidenName(path, fileName);
+  file = fileCreator(fileName, 0x40000000, 0, NULL, 1, 0, NULL);
+  CHECK((file != invalid) && (fileWriter(file, "abc", 3, &count, NULL) == 1) && (handleCloser(file) == 1));
+  snprintf(path, sizeof(path), "%s/Sub", directory);
+  CHECK(mkdir(path, 0755) == 0);
+
+  // Searches: * and ? without case, a trailing .* matches no extension too, . and .. are there
+  SearchOpener   = Find("FindFirstFileExA");
+  SearchAdvancer = Find("FindNextFileA");
+  SearchCloser   = Find("FindClose");
+  CHECK((CountFileMatches(directory, "*.TXT", "\xfc.txt", data) == 1) && (*(uint32_t*)data == 0x20));  // ARCHIVE
+  CHECK((CountFileMatches(directory, "*", "Data.bin", data) == 5) && (*(uint32_t*)(data + 32) == 3));
+  CHECK((CountFileMatches(directory, "*.*", "Sub", data) == 5) && (*(uint32_t*)data == 0x10));        // DIRECTORY
+  CHECK(CountFileMatches(directory, "Sub.*", "Sub", data) == 1);
+  CHECK(CountFileMatches(directory, "?ATA.bin", "Data.bin", data) == 1);
+  CHECK(CountFileMatches(directory, "?.txt", "\xfc.txt", data) == 1);                                // a character, not a byte
+  CHECK(CountFileMatches(directory, "\xdc.TXT", "\xfc.txt", data) == 1);                            // the case of Latin-1
+  CHECK((CountFileMatches(directory, "*.none", "", data) == -1) && (getError() == 2));                 // ERROR_FILE_NOT_FOUND
+  CHECK((CountFileMatches(directory, "none\\*", "", data) == -1) && (getError() == 3));               // ERROR_PATH_NOT_FOUND
+  snprintf(path, sizeof(path), "%s\\Data.bin", directory);
+  file = SearchOpener(path, 1, data, 0, NULL, 0);                               // FindExInfoBasic
+  CHECK((file != invalid) && (SearchAdvancer(file, data) == 0) && (getError() == 18));  // ERROR_NO_MORE_FILES
+  CHECK((SearchCloser(file) == 1) && (SearchCloser(invalid) == 0) && (getError() == 6));
+  CHECK((SearchCloser(file) == 0) && (getError() == 6));                       // closed already
+  CHECK((SearchAdvancer(file, data) == 0) && (getError() == 6));
+  CHECK((SearchCloser((void*)(intptr_t)0x10000) == 0) && (getError() == 6));  // the handle of a descriptor
+  CHECK(fileDeleter(fileName) == 1);
+  snprintf(path, sizeof(path), "%s/\xc3\xbc.txt", directory);
+  CHECK(unlink(path) == 0);
+  snprintf(path, sizeof(path), "%s/Sub", directory);
+  CHECK((rmdir(path) == 0) && (rmdir(directory) == 0));
+
+  // Standard handles are 0x100 and the descriptor until SetStdHandle(); there is no console
+  void* (LIBRARY_ABI *standardReader)(uint32_t) = Find("GetStdHandle");
+  int32_t (LIBRARY_ABI *standardWriter)(uint32_t, void*) = Find("SetStdHandle");
+  int32_t (LIBRARY_ABI *modeReader)(void*, uint32_t*) = Find("GetConsoleMode");
+  uint32_t (LIBRARY_ABI *pageReader)() = Find("GetConsoleCP");
+  int32_t (LIBRARY_ABI *consoleWriter)(void*, const uint16_t*, uint32_t, uint32_t*, void*) = Find("WriteConsoleW");
+  int32_t (LIBRARY_ABI *consoleReader)(void*, uint16_t*, uint32_t, uint32_t*, void*) = Find("ReadConsoleW");
+  void* output = standardReader((uint32_t)-11);
+
+  CHECK(output == (void*)(intptr_t)0x101);
+  CHECK((standardWriter((uint32_t)-11, NULL) == 1) && (standardReader((uint32_t)-11) == NULL));
+  CHECK(standardWriter((uint32_t)-11, output) == 1);
+  CHECK((standardWriter(5, output) == 0) && (getError() == 6));
+  CHECK((modeReader(output, &count) == 0) && (getError() == 6));
+  CHECK(pageReader() == 0);
+  count = 1;
+  CHECK((consoleWriter(output, fileName, 1, &count, NULL) == 0) && (count == 0));
+  count = 1;
+  CHECK((consoleReader(standardReader((uint32_t)-10), fileName, 1, &count, NULL) == 0) && (count == 0));
+
+  // Features of the processor: no __fastfail()
+  int32_t (LIBRARY_ABI *featureTester)(uint32_t) = Find("IsProcessorFeaturePresent");
+
+  CHECK(featureTester(10) == 1);                                                // PF_XMMI64_INSTRUCTIONS_AVAILABLE
+  CHECK(featureTester(23) == 0);                                                // PF_FASTFAIL_AVAILABLE
+  CHECK(featureTester(39) == (__builtin_cpu_supports("avx") != 0));             // PF_AVX_INSTRUCTIONS_AVAILABLE
+  CHECK(featureTester(1000) == 0);
 
   printf("Kernel32: %s\n", failures ? "FAILED" : "ok");
   return failures ? EXIT_FAILURE : EXIT_SUCCESS;

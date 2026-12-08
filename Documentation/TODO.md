@@ -28,6 +28,22 @@ of what a DLL may need and what it would take, not as work to do.
   fields kept updated, only if a DLL reads it (grep the disassembly for
   `0x7ffe0`).
 
+### Files (Kernel32.c)
+
+Files are there as far as stdio and the low I/O of a static CRT go (see the
+list in Design.md). Possible work, only for a DLL that imports it:
+
+- directories (`CreateDirectoryW`, `RemoveDirectoryW`), attributes and times
+  (`GetFileAttributesExW`, `GetFileInformationByHandle`, `GetFileSizeEx`), the
+  wide searches `_findfirst()` of the UCRT calls (`FindFirstFileExW`,
+  `FindNextFileW`), `GetFullPathNameW`, temporary files (`GetTempPathW`);
+- `FILE_FLAG_DELETE_ON_CLOSE` (refused now: removing the name after the open
+  races with a rename of the file; it would take the name kept with the handle
+  and a check of the inode at the last close), `MOVEFILE_COPY_ALLOWED` across
+  file systems, sharing modes, overlapped I/O;
+- drives and UNC names: a name is relative to the current directory or
+  absolute in Linux.
+
 ### Exceptions (Exception.c)
 
 - **`__CxxFrameHandler4` of MSVC.** `_GCC_specific_handler` of MinGW and

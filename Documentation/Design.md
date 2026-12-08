@@ -16,7 +16,7 @@ Files:
 | `Loader/Exception.c` | Optional provider: structured exceptions of Windows x64 raised and handled inside DLLs (`RaiseException`, `RtlUnwindEx`, `RtlVirtualUnwind`, `__C_specific_handler`...), and guards of the host (`TryLibraryCall`) for what DLLs do not handle |
 | `Tests/Kernel32Test.c` | Calls the provider's functions through ms_abi pointers |
 | `Tests/ExceptionTest.c` | Exceptions raised and handled inside a generated DLL: filters, termination handlers, consolidation, nested and collided ones, guards of the host, `RtlVirtualUnwind` |
-| `Tests/WineOracle.c`, `Tests/WineOracle.py` | The same scenarios, `RtlVirtualUnwind` at every instruction of the generated DLLs, a DLL of clang with `__try`/`__except`/`__finally` and a DLL with C++ exceptions built by MinGW g++ and by clang-cl with the static CRT of MSVC, run here and under Wine and compared (`make wine-oracle`; `WineGuard.S`, `WineRunner.c`, `WineSEH.c`, `WineCxx.cpp` are the Windows side) |
+| `Tests/WineOracle.c`, `Tests/WineOracle.py` | The same scenarios, `RtlVirtualUnwind` at every instruction of the generated DLLs, a DLL of clang with `__try`/`__except`/`__finally` and a DLL with C++ exceptions built by MinGW g++ and by clang-cl with the static CRT of MSVC (which also runs stdio and files of its CRT), run here and under Wine and compared (`make wine-oracle`; `WineGuard.S`, `WineRunner.c`, `WineSEH.c`, `WineCxx.cpp` are the Windows side) |
 | `Tests/FrameBridgeTest.c` | Traces from a callback and from a signal handler through DLL frames, with libgcc, libunwind and a baseline without the bridge |
 | `Tests/SymbolBridgeTest.c` | `dladdr`, `dlsym`, `dl_iterate_phdr` on wrapped images, a trace named by `dladdr` alone |
 | `Tests/LoadLibraryTest.py`, `Tests/LoadLibraryTest.c` | Generator of small test DLLs (no Windows toolchain needed) and the test of the loader on them |
@@ -85,8 +85,10 @@ which is what Wine exists for:
   handled by the optional `Exception.c`, see Exceptions below);
 - the dynamic CRT: `vcruntime140.dll`, `msvcp140.dll` and `ucrtbase.dll`, which
   import hundreds of functions of NTDLL and KERNEL32;
-- files, consoles, the registry, real locales, `KUSER_SHARED_DATA`, 32-bit
-  pointers of images that are not large address aware.
+- files past what stdio of a static CRT does with them (directories,
+  attributes, sharing modes, overlapped I/O), consoles, the registry, real
+  locales, `KUSER_SHARED_DATA`, 32-bit pointers of images that are not large
+  address aware.
 
 Implementing that piece by piece would grow into a second Wine. So there are
 two steps: a DLL inside the line runs in the process through this loader; a
@@ -105,8 +107,11 @@ To see on which side a DLL is, run the tools of Assessing a new DLL below:
   libstdc++ call a few functions of memory and strings in normal work (stdio
   only to report `std::terminate`), a provider of the host covers them, as
   the one in `Tests/WineOracle.c`;
-- file, registry or console functions reachable from the exports: Wine, unless
-  a few of them are worth a provider;
+- stdio and the files of a static CRT (`fopen`, `fread`, `fwrite`, `fseek`,
+  `rename`, `remove`, `printf` to the standard streams): this loader, see the
+  files of `Kernel32.c` below; other file functions (directories, attributes,
+  wide searches), the registry or the console reachable from the exports:
+  Wine, unless a few of them are worth a provider;
 - only computation, the heap, synchronization, time and the startup of a
   static CRT: this loader.
 
@@ -623,8 +628,8 @@ module gets:
 - `DllMain`, static TLS, dependencies;
 - unresolved imports grouped: dynamic CRT and Windows subsystems (beyond the
   line, Wine), exceptions (`Exception.c`, which the tool does not link), files
-  and consoles (beyond the line unless only error paths need them), and the
-  rest (candidates for a provider);
+  past stdio and consoles (beyond the line unless only error paths need
+  them), and the rest (candidates for a provider);
 - with `--attach`, `DllMain` runs in a child process (`AttachLibrary`): it
   passes, returns FALSE, or aborts on an unresolved import named in the
   output. The exit status is 1 when the DLL does not load or `DllMain`
@@ -755,11 +760,14 @@ Implemented now in `Kernel32.c`:
   at the exit of a prepared thread and in `FlsFree`). As in Windows, `TlsFree`
   and `FlsFree` clear the index in every thread with a TEB that has set a value,
   and `FlsFree` hands the value of each to the callback; reading takes no lock;
-- modules: `GetModuleHandleA`, `GetModuleHandleW`, `GetProcAddress` (emulated
+- modules: `GetModuleHandleA`, `GetModuleHandleW`, `GetModuleHandleExW` (by
+  name or by an address inside an image), `GetProcAddress` (emulated
   KERNEL32.dll and loaded images), `GetModuleFileNameA`,
-  `DisableThreadLibraryCalls`, `LoadLibraryExW` and `FreeLibrary` (KERNEL32
-  alone: the CRT of a current MSVC looks so for functions of newer Windows in
-  `api-ms-win-core-*` and `kernel32`, and falls back to what it imports);
+  `DisableThreadLibraryCalls`, `LoadLibraryExW` (KERNEL32 alone: the CRT of a
+  current MSVC looks so for functions of newer Windows in `api-ms-win-core-*`
+  and `kernel32`, and falls back to what it imports) and `FreeLibrary`, which
+  unloads nothing: images keep no count of references for Windows code, the
+  host loads and frees them;
 - startup of the CRT: `GetCommandLineA`, `GetCommandLineW`, `GetStartupInfoA`,
   `GetStartupInfoW`, `InitializeSListHead` and `InterlockedFlushSList` (the
   list of `type_info` names of vcstartup, nothing pushes to it here),
@@ -767,8 +775,39 @@ Implemented now in `Kernel32.c`:
   `FreeEnvironmentStringsW`, `EncodePointer`, `DecodePointer`,
   `SetUnhandledExceptionFilter`, `UnhandledExceptionFilter`, `ExitProcess`
   and `TerminateProcess` (both report and abort);
-- standard streams: `GetStdHandle`, `GetFileType`, `SetHandleCount`,
-  `WriteFile`;
+- files, what stdio and the low I/O of a static CRT call: `GetStdHandle`,
+  `SetStdHandle`, `GetFileType`, `SetHandleCount`, `CreateFileW`, `ReadFile`,
+  `WriteFile`, `SetFilePointerEx`, `SetEndOfFile`, `FlushFileBuffers`,
+  `CloseHandle`, `DeleteFileW`, `MoveFileExW`. A handle is a file descriptor
+  plus 0x100 (the standard ones are 0x100 to 0x102 until `SetStdHandle`), the
+  descriptor as a shared object of the process sees it: one the host closes
+  and opens again is the new file. A name is UTF-16 converted to UTF-8 with
+  `\` as `/`, relative to the current directory of the process (no drives);
+  names of devices are for opening alone (`NUL` opens `/dev/null`, a delete or
+  a move refuses it). A handle without access to the data is `O_PATH`.
+  `WriteFile` writes all of the data; bytes written are a success with their
+  count, so are none to a full pipe of `O_NONBLOCK`, as with `PIPE_NOWAIT`.
+  Errors of Linux map to those of Windows (`ERROR_FILE_EXISTS` of
+  `CREATE_NEW`, `ERROR_ALREADY_EXISTS` of `CREATE_ALWAYS`, `OPEN_ALWAYS` and of
+  `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`, so `rename()` of the CRT
+  does not replace a file, as in Windows; that move is `renameat2()` with
+  `RENAME_NOREPLACE`, or a link and an unlink where the file system lacks it).
+  Not here: sharing modes, overlapped I/O and `FILE_FLAG_DELETE_ON_CLOSE`
+  (refused: a name removed after the open could be another file by then),
+  inheritance (descriptors are `O_CLOEXEC`), a move across file systems
+  (`MOVEFILE_COPY_ALLOWED` gives `ERROR_NOT_SAME_DEVICE`);
+- searches: `FindFirstFileExA`, `FindNextFileA`, `FindClose` (names in the
+  ANSI page, one character a byte, `*` and `?` without case of Latin-1, a
+  trailing `.*` also matches no extension, the time of the last write stands
+  for the time of creation; a handle is looked for in the list of open
+  searches, so a closed or a foreign one is `ERROR_INVALID_HANDLE`, and the
+  lock of the list serializes the reads of directories);
+- no console: `GetConsoleMode`, `GetConsoleCP`, `WriteConsoleW` and
+  `ReadConsoleW` fail as for a handle that is no console, so the CRT writes
+  and reads the standard streams with `WriteFile` and `ReadFile`;
+- `IsProcessorFeaturePresent`: what x86-64 has and what CPUID reports, but no
+  `__fastfail` (`int 0x29` is a SIGSEGV here): without it the CRT ends a
+  failure through `TerminateProcess`, which reports and aborts;
 - code pages and locale (Windows-1252, 437, UTF-8, Latin-1 types and case):
   `GetACP`, `GetOEMCP`, `GetThreadLocale`, `IsValidCodePage`, `GetCPInfo`,
   `WideCharToMultiByte`, `MultiByteToWideChar`, `GetStringTypeW`,
@@ -906,7 +945,12 @@ guard with and without destructors on the way), and of the same source built
 by clang-cl with the static CRT of MSVC (`/MT /EHsc`, with `XWIN` naming the
 CRT and SDK of Microsoft that `xwin splat` unpacks: `__CxxFrameHandler3` of
 vcruntime, `std::out_of_range` of its STL, the startup of vcruntime and the
-UCRT); `WineOracle.py` compares the two line by line: the order of filters,
+UCRT; then `printf()` to the standard output, a file written in text mode and
+read back in binary and in text mode, sought, told, appended, renamed onto an
+existing name, renamed and removed through the UCRT, and searches of
+`FindFirstFileExA` and `GetModuleHandleExW` by an address called directly,
+the files on a stack of the loader too);
+`WineOracle.py` compares the two line by line: the order of filters,
 handlers and termination handlers, the flags, the fields of the dispatcher
 context in both phases, the frames, results and registers. The DLLs of clang,
 MinGW g++ and clang-cl are optional: a mode runs only when `make` built its

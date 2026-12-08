@@ -71,7 +71,8 @@ unexpected call is never silent.
   constructor or passed per load, overlaying real DLLs or replacing them;
   `Loader/Kernel32.c` implements the part of KERNEL32 a static CRT and plain
   computational code need (errors, time, critical sections, heap, TLS and FLS,
-  code pages, a few stubs);
+  code pages, files on descriptors of the host for stdio of the CRT, searches,
+  a few stubs);
 - error codes for failures, a list of unresolved imports, names for addresses
   inside DLLs (`A.dll+0x1003 (Twice+0x3)`) that are safe in a fault handler;
 - messages to stderr, or through one process-wide function with the signature
@@ -85,7 +86,8 @@ unexpected call is never silent.
   `SetUnhandledExceptionFilter`, then is reported and aborts. Checked on
   generated DLLs, on `__try` code of clang, on C++ exceptions of MinGW g++
   (libgcc and libstdc++ as they are) and of the static CRT of MSVC
-  (`__CxxFrameHandler3` in a DLL built by clang-cl), also against Wine;
+  (`__CxxFrameHandler3` in a DLL built by clang-cl, which also runs stdio and
+  files of its UCRT there), also against Wine;
   `__CxxFrameHandler4`, whose tables only MSVC emits, has not run on it yet;
 - observers of loads and unloads, and two of them on top: `FrameBridge.c`
   translates the `.pdata` of DLLs into DWARF CFI for libgcc and libunwind, so
@@ -98,10 +100,11 @@ unexpected call is never silent.
 
 Everything past that is Windows itself, which is what Wine is for: faults of
 the processor as exceptions (a `__try` around an access violation), the
-dynamic CRT (`vcruntime140`, `msvcp140`, `ucrtbase`), files, consoles, the
-registry, real locales, 32-bit images and images that are not large address
-aware. A DLL that needs those
-belongs in Wine; the tools below tell on which side a DLL is.
+dynamic CRT (`vcruntime140`, `msvcp140`, `ucrtbase`), files past what stdio of
+a static CRT does with them (directories, attributes, sharing modes,
+overlapped I/O), consoles, the registry, real locales, 32-bit images and images
+that are not large address aware. A DLL that needs those belongs in Wine; the
+tools below tell on which side a DLL is.
 
 ## Quick start
 
