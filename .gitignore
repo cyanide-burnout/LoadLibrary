@@ -9,3 +9,6 @@ Tests/framebridge-baseline
 Tests/framebridge-libunwind
 Tests/symbolbridge-test
 Tests/symbolbridge-names
+Tests/exception-test
+Tests/wine-oracle
+Tests/Wine/

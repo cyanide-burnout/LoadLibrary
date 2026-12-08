@@ -16,6 +16,7 @@ Files:
 | `Loader/Exception.c` | Optional provider: structured exceptions of Windows x64 raised and handled inside DLLs (`RaiseException`, `RtlUnwindEx`, `RtlVirtualUnwind`, `__C_specific_handler`...), and guards of the host (`TryLibraryCall`) for what DLLs do not handle |
 | `Tests/Kernel32Test.c` | Calls the provider's functions through ms_abi pointers |
 | `Tests/ExceptionTest.c` | Exceptions raised and handled inside a generated DLL: filters, termination handlers, consolidation, nested and collided ones, guards of the host, `RtlVirtualUnwind` |
+| `Tests/WineOracle.c`, `Tests/WineOracle.py` | The same scenarios, `RtlVirtualUnwind` at every instruction of the generated DLLs and a DLL of clang with `__try`/`__except`/`__finally`, run here and under Wine and compared (`make wine-oracle`; `WineGuard.S`, `WineRunner.c`, `WineSEH.c` are the Windows side) |
 | `Tests/FrameBridgeTest.c` | Traces from a callback and from a signal handler through DLL frames, with libgcc, libunwind and a baseline without the bridge |
 | `Tests/SymbolBridgeTest.c` | `dladdr`, `dlsym`, `dl_iterate_phdr` on wrapped images, a trace named by `dladdr` alone |
 | `Tests/LoadLibraryTest.py`, `Tests/LoadLibraryTest.c` | Generator of small test DLLs (no Windows toolchain needed) and the test of the loader on them |
@@ -459,7 +460,10 @@ How it works, as in Windows:
 
 - `RaiseException`, `RtlRaiseException` and `RtlUnwindEx` are entries in
   assembly that capture the CONTEXT of their caller, as it is after the
-  return, and give it to the dispatcher;
+  return, and give it to the dispatcher. So the `ExceptionAddress` of
+  `RaiseException` and the context its filters get are those of the caller;
+  in Windows it raises from a frame of its own, and both point inside
+  `KERNELBASE!RaiseException`;
 - phase 1 walks the frames from the raise up, as `RtlDispatchException`. A
   frame of a PE image is unwound by its `.pdata` and `UNWIND_INFO` with the
   rules of `RtlVirtualUnwind`: epilogues are recognized by code, chained
@@ -828,6 +832,27 @@ the restore of XMM registers, the pruning of the running handlers, the order
 of guards and handlers, the TEB given back, the unwind to a guard or the end
 of a filter left by `longjmp()` is taken out of `Exception.c`, and hangs
 without the collision.
+
+`WineOracle.c` checks the same against Wine (`make wine-oracle`, with
+mingw-w64 and Wine, clang for the last part). Built for Linux and as
+`TEST.dll` for Wine, it writes a protocol of the scenarios of
+`ExceptionTest.c`, of `RtlLookupFunctionEntry` and `RtlVirtualUnwind` at
+every instruction of `X.dll` and `Y.dll` (the handler and its data, the
+frame, every nonvolatile register, the context pointers), of
+`RtlCaptureContext` and `RtlRestoreContext`, of the filter of
+`SetUnhandledExceptionFilter`, and of a DLL built by clang with
+`__try`/`__except`/`__finally` and no CRT; `WineOracle.py` compares the two
+line by line: the order of filters, handlers and termination handlers, the
+flags, the fields of the dispatcher context in both phases, the frames,
+results and registers. With Wine 10.0 they are the same but for two
+differences of Wine, which the script counts as known: its
+`__C_specific_handler` unwinds to an `__except` block with 0 in RAX, where the
+code of compilers expects the exception code (clang reads `GetExceptionCode()`
+there from RAX; `RtlUnwindEx` gets it as the value to return), so the code is
+0 in such a block under Wine; and the `STATUS_NONCONTINUABLE_EXCEPTION` of a
+noncontinuable exception continued by a filter has no inner record there,
+where Windows links the first one as its `ExceptionRecord`. An exception nothing handles aborts here and ends in the
+debugger of Wine; the protocol up to it is compared.
 
 `FrameBridgeTest.c` traces from a callback called by a DLL and from a signal
 handler (`ud2` in a leaf without `.pdata`) through a frame with a frame

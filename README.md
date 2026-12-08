@@ -60,7 +60,10 @@ unexpected call is never silent.
   unwinds C++ catch blocks are built on, nested and collided exceptions; a
   guard of the host (`TryLibraryCall`) takes what the DLL does not, after its
   frames are unwound; outside of guards such an exception goes to
-  `SetUnhandledExceptionFilter`, then is reported and aborts;
+  `SetUnhandledExceptionFilter`, then is reported and aborts. Checked on
+  generated DLLs and on `__try` code of clang, also against Wine; the C++
+  handlers of real CRTs (`__CxxFrameHandler3`/`4`, MinGW) have not run on it
+  yet;
 - observers of loads and unloads, and two of them on top: `FrameBridge.c`
   translates the `.pdata` of DLLs into DWARF CFI for libgcc and libunwind, so
   backtraces of fault handlers pass through DLL frames, epilogues included;
@@ -85,6 +88,8 @@ make check
 
 builds the loader, the tools and the example, generates small test DLLs with a
 Python script (no Windows toolchain is needed) and runs the tests on them.
+`make wine-oracle` compares the exceptions with Wine (it needs mingw-w64 and
+Wine, and clang for a DLL with `__try`).
 
 Using it in a program:
 

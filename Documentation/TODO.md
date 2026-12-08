@@ -30,7 +30,8 @@ of what a DLL may need and what it would take, not as work to do.
 
 ### Exceptions (Exception.c)
 
-- **The C++ handlers of real CRTs.** Checked on generated DLLs only.
+- **The C++ handlers of real CRTs.** Checked on generated DLLs and on C
+  `__try`/`__except`/`__finally` of clang (`make wine-oracle`) only.
   `__CxxFrameHandler3`/`4` of a static MSVC CRT and `_GCC_specific_handler` of
   MinGW use what is there (consolidated unwinds, `RtlPcToFileHeader`,
   `RtlLookupFunctionEntry`, `RtlVirtualUnwind`), but have not run on it. A

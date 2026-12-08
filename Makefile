@@ -57,6 +57,34 @@ Tests/symbolbridge-test: Tests/SymbolBridgeTest.c $(OBJECTS) $(BRIDGES)
 Tests/symbolbridge-names: Tests/SymbolBridgeTest.c $(OBJECTS) Loader/SymbolBridge.o
 	$(CC) $(CFLAGS) -rdynamic -DNAMES_ONLY $^ -ldl -lpthread -o $@
 
+# Exception.c against Wine (not part of check): WineOracle.c built for Linux and with mingw as TEST.dll, a DLL of
+# clang with __try/__except/__finally when clang is there, the protocols compared by WineOracle.py
+
+MINGW       ?= x86_64-w64-mingw32-gcc
+CLANG       ?= clang
+WINE_ORACLE  = Tests/Wine
+WINE_SEH    := $(if $(shell command -v $(CLANG) 2>/dev/null),$(WINE_ORACLE)/SEH.dll)
+
+Tests/wine-oracle: Tests/WineOracle.c $(OBJECTS) Loader/Exception.o
+	$(CC) $(CFLAGS) $^ -lpthread -o $@
+
+$(WINE_ORACLE)/TEST.dll: Tests/WineOracle.c Tests/WineGuard.S
+	@mkdir -p $(WINE_ORACLE)
+	$(MINGW) -O2 -Wall -DORACLE_WINDOWS -D__USE_MINGW_ANSI_STDIO=1 -shared -static-libgcc $^ -o $@
+
+$(WINE_ORACLE)/runner.exe: Tests/WineRunner.c
+	@mkdir -p $(WINE_ORACLE)
+	$(MINGW) -O2 -Wall $< -o $@
+
+$(WINE_ORACLE)/SEH.dll: Tests/WineSEH.c
+	@mkdir -p $(WINE_ORACLE)
+	$(CLANG) --target=x86_64-w64-windows-gnu -fms-extensions -O2 -Wall -c $< -o $(WINE_ORACLE)/SEH.o
+	$(MINGW) -shared -nostdlib $(WINE_ORACLE)/SEH.o -Wl,-e,DllMain -lkernel32 -lntdll -o $@
+
+wine-oracle: Tests/wine-oracle $(WINE_ORACLE)/TEST.dll $(WINE_ORACLE)/runner.exe $(WINE_SEH)
+	python3 Tests/LoadLibraryTest.py $(WINE_ORACLE)
+	python3 Tests/WineOracle.py $(WINE_ORACLE) Tests/wine-oracle
+
 # Test DLLs are generated, no Windows toolchain is needed
 
 check: all $(TESTS)
@@ -78,5 +106,7 @@ clean:
 	rm -f $(OBJECTS) $(BRIDGES) $(PLUGINS) $(TOOLS) $(TESTS) Tests/framebridge-libunwind
 	rm -f $(DLLS)/*.dll
 	-rmdir $(DLLS)
+	rm -f Tests/wine-oracle
+	rm -rf $(WINE_ORACLE)
 
-.PHONY: all check clean
+.PHONY: all check clean wine-oracle
