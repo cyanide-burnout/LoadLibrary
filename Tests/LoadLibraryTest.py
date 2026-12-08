@@ -24,7 +24,9 @@
 #          pushes, a save by MOV and a dynamic allocation only the frame pointer describes, and calls Middle(),
 #          whose body is a chained fragment calling callback(value); Trap() is a leaf without .pdata (ud2);
 #          Split(callback, value) is split as MSVC does: its body is a second entry of .pdata, not chained, that
-#          repeats the operations of the prolog at offset 0
+#          repeats the operations of the prolog at offset 0; Steps(value) = value + 5 loads two constants through
+#          the stack (push imm8, pop) as the Intel compiler does and ends with the epilogue of MSVC (mov rsp, r11);
+#          Dispatch(value) calls Steps(value) by a tail call through a register, as dispatchers of Intel do
 #
 # usage: LoadLibraryTest.py <output directory>
 
@@ -480,15 +482,39 @@ def main():
     code.emit(b'\x48\x83\xc4\x20')                       # add rsp, 0x20
     code.emit(b'\x5b\xc3')                               # pop rbx; ret
     code.label('SplitEnd')
+    code.label('Steps')
+    code.emit(b'\x53')                                   # push rbx                   1
+    code.emit(b'\x41\x54')                               # push r12                   3
+    code.emit(b'\x48\x83\xec\x28')                       # sub rsp, 0x28              7
+    code.emit(b'\x48\x89\x74\x24\x40')                   # mov [rsp + 0x40], rsi      12
+    code.emit(b'\x6a\x02\x41\x5c')                       # push 2; pop r12
+    code.emit(b'\x6a\x03\x5e')                           # push 3; pop rsi
+    code.emit(b'\x48\x89\xc8')                           # mov rax, rcx
+    code.emit(b'\x4c\x01\xe0')                           # add rax, r12
+    code.emit(b'\x48\x01\xf0')                           # add rax, rsi
+    code.emit(b'\x4c\x8d\x5c\x24\x28')                   # lea r11, [rsp + 0x28]
+    code.emit(b'\x49\x8b\x73\x18')                       # mov rsi, [r11 + 0x18]
+    code.emit(b'\x49\x8b\xe3')                           # mov rsp, r11
+    code.emit(b'\x41\x5c\x5b\xc3')                       # pop r12; pop rbx; ret
+    code.label('StepsEnd')
+    code.label('Dispatch')
+    code.emit(b'\x48\x83\xec\x28')                       # sub rsp, 0x28              4
+    code.rip(b'\x48\x8d\x15', 'code:Steps')              # lea rdx, [rip + Steps]
+    code.emit(b'\x48\x83\xc4\x28')                       # add rsp, 0x28
+    code.emit(b'\xff\xe2')                               # jmp rdx
+    code.label('DispatchEnd')
     unwind_info = [
         {'begin': 'Outer', 'end': 'OuterEnd', 'prolog': 16, 'frame': (5, 2),
          'codes': [(1, 0, 5, []), (2, 0, 3, []), (6, 2, (0x48 - 8) // 8, []), (11, 3, 0, []), (16, 4, 6, [0x40 // 8])]},
         {'begin': 'Middle', 'end': 'MiddleBody', 'prolog': 7, 'codes': [(7, 1, 0, [0x88 // 8])]},
         {'begin': 'MiddleBody', 'end': 'MiddleEnd', 'prolog': 0, 'codes': [], 'chain': 1},
         {'begin': 'Split', 'end': 'SplitTail', 'prolog': 5, 'codes': [(1, 0, 3, []), (5, 2, (0x20 - 8) // 8, [])]},
-        {'begin': 'SplitTail', 'end': 'SplitEnd', 'prolog': 0, 'codes': [(0, 0, 3, []), (0, 2, (0x20 - 8) // 8, [])]}]
+        {'begin': 'SplitTail', 'end': 'SplitEnd', 'prolog': 0, 'codes': [(0, 0, 3, []), (0, 2, (0x20 - 8) // 8, [])]},
+        {'begin': 'Steps', 'end': 'StepsEnd', 'prolog': 12,
+         'codes': [(1, 0, 3, []), (3, 0, 12, []), (7, 2, (0x28 - 8) // 8, []), (12, 4, 6, [0x40 // 8])]},
+        {'begin': 'Dispatch', 'end': 'DispatchEnd', 'prolog': 4, 'codes': [(4, 2, (0x28 - 8) // 8, [])]}]
     images['X.dll'] = build('X.dll', 0x10000000, code, {},
-                            [(label, ('code', label)) for label in ('Outer', 'OuterEnd', 'Middle', 'MiddleBody', 'MiddleEnd', 'Trap', 'TrapEnd', 'Split')], {},
+                            [(label, ('code', label)) for label in ('Outer', 'OuterEnd', 'Middle', 'MiddleBody', 'MiddleEnd', 'Trap', 'TrapEnd', 'Split', 'Steps', 'StepsEnd', 'Dispatch', 'DispatchEnd')], {},
                             pdata=unwind_info)
 
     for name, image in images.items():

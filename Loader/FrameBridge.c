@@ -15,6 +15,9 @@
 // Gaps of executable sections not covered by .pdata are leaf functions, as for the unwinder of Windows: the return
 // address is at [rsp]. Epilogues are not in UNWIND_INFO (Windows recognizes them by code, they are canonical):
 // FrameBridge finds them the same way and gives each one rows of its own, so a fault inside an epilogue unwinds too.
+// The Intel compiler loads small constants through the stack (push imm8, pop reg) in bodies without a frame register,
+// UNWIND_INFO does not describe that and the unwinder of Windows misses the frame at the pop: FrameBridge gives those
+// pops rows of their own as well.
 //
 // Limits: nonvolatile XMM registers are not described: the System V caller does not keep them anyway, and libunwind
 // refuses DWARF registers above 16; UWOP_PUSH_MACHFRAME (interrupt frames of drivers) leaves its function without an
@@ -376,9 +379,12 @@ struct Step
 };
 
 // Epilogues of x64 are canonical, that is how the unwinder of Windows recognizes them by code:
-//   [add rsp, N | lea rsp, [FrameRegister + D]] pop (the pushes of the prolog in reverse) ret | jmp out of the function
-// The pattern is strict (sizes and registers come from the prolog), so a match inside other instructions is not a
-// concern. Returns the length of the epilogue at position, 0 when there is none
+//   [add rsp, N | lea rsp, [FrameRegister + D] | mov rsp, reg] pop (the pushes of the prolog in reverse)
+//   ret | jmp out of the function | jmp reg
+// MSVC releases a frame by mov rsp, r11 after lea r11, [rsp + N]: RSP is then what the pops and the return need, the
+// unwinder of Windows takes them as an epilogue from the first pop on. Dispatchers of the Intel compiler end by a tail
+// call through a register. The pattern is strict (sizes and registers come from the prolog), so a match inside other
+// instructions is not a concern. Returns the length of the epilogue at position, 0 when there is none
 
 static uint32_t MatchEpilogue(const uint8_t* code, uint32_t length, uint32_t position, const struct Shape* shape, struct Step* steps, int* number)
 {
@@ -435,6 +441,14 @@ static uint32_t MatchEpilogue(const uint8_t* code, uint32_t length, uint32_t pos
       if (shape->anchor - value != 8 + 8 * shape->count)
         return 0;
     }
+    else if ((cursor + 3 <= length) &&
+             ((((code[cursor] & 0xfe) == 0x48) && (code[cursor + 1] == 0x8b) && ((code[cursor + 2] & 0xf8) == 0xe0)) ||
+              (((code[cursor] & 0xfb) == 0x48) && (code[cursor + 1] == 0x89) && ((code[cursor + 2] & 0xc7) == 0xc4))))
+    {
+      // mov rsp, reg: the pops and the return after it place RSP
+      released = 0;
+      cursor  += 3;
+    }
 
     if ((released < 0) ||
         ((released > 0) && (released != shape->allocated)))
@@ -480,6 +494,10 @@ static uint32_t MatchEpilogue(const uint8_t* code, uint32_t length, uint32_t pos
     cursor += 6;
   else if ((cursor + 7 <= length) && (memcmp(code + cursor, "\x48\xff\x25", 3) == 0))
     cursor += 7;
+  else if ((cursor + 2 <= length) && (code[cursor] == 0xff) && ((code[cursor + 1] & 0xf8) == 0xe0))
+    cursor += 2;
+  else if ((cursor + 3 <= length) && ((code[cursor] & 0xf6) == 0x40) && (code[cursor + 1] == 0xff) && ((code[cursor + 2] & 0xf8) == 0xe0))
+    cursor += 3;
   else
     return 0;
 
@@ -490,9 +508,53 @@ static uint32_t MatchEpilogue(const uint8_t* code, uint32_t length, uint32_t pos
   return cursor - position;
 }
 
+// A constant loaded through the stack: push imm8, pop reg (not RSP), where no frame register describes the frame.
+// Returns the length of the pair at position, 0 when there is none or when the pop starts an epilogue (the push is then
+// the end of an instruction before it)
+
+static uint32_t MatchConstant(const uint8_t* code, uint32_t length, uint32_t position, const struct Shape* shape)
+{
+  struct Step steps[24];
+  uint32_t size;
+  int number;
+
+  if ((shape->framed != 0) ||
+      (position + 3 > length) ||
+      (code[position] != 0x6a))
+    return 0;
+
+  if (((code[position + 2] & 0xf8) == 0x58) &&
+      (code[position + 2] != 0x5c))
+    size = 3;
+  else if ((position + 4 <= length) &&
+           (code[position + 2] == 0x41) &&
+           ((code[position + 3] & 0xf8) == 0x58))
+    size = 4;
+  else
+    return 0;
+
+  if ((shape->count <= 16) &&
+      (MatchEpilogue(code, length, position + 2, shape, steps, &number) > 0))
+    return 0;
+
+  return size;
+}
+
+// Between the push and the pop of a constant RSP is 8 below the body
+
+static void PutConstant(struct Buffer* buffer, uint32_t* location, uint32_t position, uint32_t size, int64_t pushed)
+{
+  Advance(buffer, location, position + 2);
+  PutByte(buffer, DW_CFA_remember_state);
+  PutByte(buffer, DW_CFA_def_cfa_offset);
+  PutUnsigned(buffer, pushed + 8);
+  Advance(buffer, location, position + size);
+  PutByte(buffer, DW_CFA_restore_state);
+}
+
 // CFI of one function. CFA is RSP before the call, the CIE starts with CFA = RSP + 8 and the return address at CFA - 8.
 // Saves (UWOP_SAVE_NONVOL) are relative to the frame base of Windows: RSP at UWOP_SET_FPREG when there is a frame
-// register, RSP after the whole prolog otherwise. Epilogues get rows of their own
+// register, RSP after the whole prolog otherwise. Epilogues and push/pop constants get rows of their own
 
 static int PutInstructions(struct Buffer* buffer, struct Source* source, const struct Range* range, const struct Operation* list, int count)
 {
@@ -501,7 +563,9 @@ static int PutInstructions(struct Buffer* buffer, struct Source* source, const s
   const uint8_t* code;
   uint32_t location;
   uint32_t position;
+  uint32_t settled;
   uint32_t length;
+  uint32_t scan;
   uint32_t size;
   int64_t distance;
   int64_t pushed;
@@ -512,8 +576,9 @@ static int PutInstructions(struct Buffer* buffer, struct Source* source, const s
 
   memset(&shape, 0, sizeof(shape));
 
-  pushed = 8;
-  base   = -1;
+  pushed  = 8;
+  base    = -1;
+  settled = 0;
 
   for (index = 0; index < count; index ++)
   {
@@ -521,6 +586,7 @@ static int PutInstructions(struct Buffer* buffer, struct Source* source, const s
     {
       case UWOP_PUSH_NONVOL:
         pushed += 8;
+        settled = list[index].offset;
         if (shape.count < 16)
           shape.pushes[shape.count] = list[index].info;
         shape.count ++;
@@ -530,6 +596,7 @@ static int PutInstructions(struct Buffer* buffer, struct Source* source, const s
       case UWOP_ALLOC_LARGE:
         pushed          += list[index].value;
         shape.allocated += list[index].value;
+        settled          = list[index].offset;
         break;
 
       case UWOP_SET_FPREG:
@@ -555,9 +622,12 @@ static int PutInstructions(struct Buffer* buffer, struct Source* source, const s
   if (base < 0)
     base = pushed;
 
+  length   = range->end - range->begin;
+  code     = Resolve(source, range->begin, length);
   location = 0;
   pushed   = 8;
   framed   = 0;
+  scan     = settled;
 
   for (index = 0; index < count; index ++)
   {
@@ -565,6 +635,13 @@ static int PutInstructions(struct Buffer* buffer, struct Source* source, const s
 
     if (operation->offset < location)
       return -1;
+
+    // RSP is settled from the last push or allocation on: a chained fragment of Intel has constants in its body before
+    // the saves it describes at their places
+    for (; (code != NULL) && (scan < operation->offset); scan += (size > 0) ? size : 1)
+      if (((size = MatchConstant(code, length, scan, &shape)) > 0) &&
+          (scan + size <= operation->offset))
+        PutConstant(buffer, &location, scan, size, shape.pushed);
 
     Advance(buffer, &location, operation->offset);
 
@@ -618,15 +695,19 @@ static int PutInstructions(struct Buffer* buffer, struct Source* source, const s
     }
   }
 
-  // Epilogues, after the prolog. More pushes than a pattern can hold: no rows, as before
+  // Epilogues, after the prolog, and constants. More pushes than a pattern can hold: no epilogues, as before
 
-  length = range->end - range->begin;
-  code   = Resolve(source, range->begin, length);
-
-  for (position = location; (code != NULL) && (shape.count <= 16) && (position < length); position += (size > 0) ? size : 1)
+  for (position = location; (code != NULL) && (position < length); position += (size > 0) ? size : 1)
   {
-    if ((size = MatchEpilogue(code, length, position, &shape, steps, &number)) == 0)
+    size = (shape.count <= 16) ? MatchEpilogue(code, length, position, &shape, steps, &number) : 0;
+
+    if (size == 0)
+    {
+      if ((size = MatchConstant(code, length, position, &shape)) > 0)
+        PutConstant(buffer, &location, position, size, shape.pushed);
+
       continue;
+    }
 
     Advance(buffer, &location, position);
     PutByte(buffer, DW_CFA_remember_state);

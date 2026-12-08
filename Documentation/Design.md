@@ -26,12 +26,13 @@ Files:
 Wine runs a DLL in its own process, so the caller needs a separate process,
 a pipe or shared memory to talk to it, and Wine packages on every host.
 
-[taviso/loadlibrary](https://github.com/taviso/loadlibrary) loads only 32-bit
-PE (i386, `IMAGE_NT_OPTIONAL_HDR32_MAGIC`, built with `-m32`), so it cannot be
-used inside a 64-bit process. It also takes the opposite approach: it
-*emulates* Windows with about 50 files of Win32 implementations (heap, files,
-threads, SEH, TLS, registry...) and a TEB on `%fs`, because it was made for
-mpengine.
+[taviso/loadlibrary](https://github.com/taviso/loadlibrary) was made for one
+DLL, mpengine: it loads 32-bit PE and, since November 2026, x64 too, and takes
+the opposite approach: it *emulates* Windows with about 50 files of Win32
+implementations (heap, files, threads, SEH, TLS, registry...) and brings
+hooking (subhook, Zydis on x64) along. Its x64 unwinder (`RtlVirtualUnwind`)
+serves SEH inside the DLL; the unwinders of the host are not told about the
+frames of the DLL.
 
 This loader takes the minimal approach. It proves that the exports a caller needs do
 not need an environment, and closes every remaining gap explicitly: a patch, a
@@ -347,13 +348,18 @@ see DLL frames.
    allocations, the frame register (`UWOP_SET_FPREG`, so a dynamic allocation
    below it unwinds too), saves by `MOV` relative to the frame base of Windows;
 2. finds epilogues by code, as the unwinder of Windows does: they are
-   canonical (`add rsp, N` or `lea rsp, [frame + D]`, the pops of the prolog in
-   reverse, `ret` or a jump out of the function), and the pattern is checked
-   against the prolog, so each one gets rows of its own;
-3. covers gaps of executable sections between functions as leaves (the return
+   canonical (`add rsp, N`, `lea rsp, [frame + D]` or `mov rsp, r11` of MSVC,
+   the pops of the prolog in reverse, `ret` or a jump out of the function, a
+   tail call through a register included), and the pattern is checked against
+   the prolog, so each one gets rows of its own;
+3. gives rows of their own to constants the Intel compiler loads through the
+   stack (`push imm8`, `pop reg`) in bodies without a frame register:
+   `UNWIND_INFO` does not describe them, and the unwinder of Windows misses the
+   frame at the `pop`;
+4. covers gaps of executable sections between functions as leaves (the return
    address at `[rsp]`), which is what Windows assumes for code without
    `.pdata`;
-4. registers the `.eh_frame` it made in libgcc (`__register_frame`, then one
+5. registers the `.eh_frame` it made in libgcc (`__register_frame`, then one
    lookup so libgcc sorts it now and not in a fault handler that may have
    interrupted `malloc`) and in libunwind (`_U_dyn_register` with a search
    table next to the image), and removes both before the image is unmapped.
@@ -666,8 +672,10 @@ The loader itself is tested on generated DLLs (`LoadLibraryTest.py`):
 `FrameBridgeTest.c` traces from a callback called by a DLL and from a signal
 handler (`ud2` in a leaf without `.pdata`) through a frame with a frame
 pointer and a dynamic allocation, and through chained unwind information, up
-to `main`: with libgcc, with libunwind, and as a baseline without the bridge,
-where the same traces must stop at the DLL. `SymbolBridgeTest.c` checks
+to `main`, and runs two functions under the trap flag to trace at every
+instruction: constants loaded through the stack, the epilogue of MSVC, a tail
+call through a register. All of it with libgcc, with libunwind, and as a
+baseline without the bridge, where the same traces must stop at the DLL. `SymbolBridgeTest.c` checks
 `dladdr` (an export, a chained fragment, a leaf), `dlsym` through the handle,
 `dl_iterate_phdr`, DLLs with dependencies and small section alignment working
 inside the objects, an image with stripped relocations mapped by the loader,
