@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <libgen.h>
 #include <limits.h>
+#include <signal.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -268,9 +269,12 @@ static void* StackContext = NULL;
 
 static __thread uint8_t* LibraryStackBase = NULL;   // Top of the stack of the thread for Windows code
 static __thread uint8_t* LibraryStackLimit = NULL;  // Its lowest usable address, the guard page is below
-static __thread int LibraryStackDepth = 0;           // Calls of RunOnLibraryStack() in progress
+static __thread uint64_t LibraryStackCaller = 0;    // Frame of RunOnLibraryStack() whose call is on that stack, or 0
+static __thread uint64_t ThreadStackBase = 0;       // StackBase and StackLimit of the TEB for the stack of the thread
+static __thread uint64_t ThreadStackLimit = 0;      //
 
 static void ReleaseLibraryStack();
+static void RestoreThreadStack();
 
 static void CallTLSCallbacks(struct Module* image, uint32_t reason)
 {
@@ -346,7 +350,11 @@ static void ReleaseTEB(void* argument)
   struct Module* image;
   void** blocks;
 
-  // Destructor of the thread: GS still points to the TEB, so DLL code can run
+  // Destructor of the thread: GS still points to the TEB, so DLL code can run. A call of RunOnLibraryStack() left by
+  // pthread_exit() did not restore the TEB, DLL_THREAD_DETACH runs on the stack of the thread
+
+  if (LibraryStackCaller != 0)
+    RestoreThreadStack();
 
   pthread_mutex_lock(&LibraryLock);
 
@@ -450,8 +458,10 @@ int PrepareLibraryThread()
     {
       if (pthread_attr_getstack(&attributes, &address, &size) == 0)
       {
-        WRITE64(block + TEB_STACK_BASE,  (uint64_t)address + size);
-        WRITE64(block + TEB_STACK_LIMIT, (uint64_t)address);
+        ThreadStackBase  = (uint64_t)address + size;
+        ThreadStackLimit = (uint64_t)address;
+        WRITE64(block + TEB_STACK_BASE,  ThreadStackBase);
+        WRITE64(block + TEB_STACK_LIMIT, ThreadStackLimit);
       }
 
       pthread_attr_destroy(&attributes);
@@ -641,36 +651,61 @@ static void CallOnLibraryStack(void* context)
   call->result = call->function(call->arguments);
 }
 
+// The call is marked before the TEB changes and unmarked after it is restored: a handler of a signal that sees no
+// call sees the TEB of the thread
+
+static void RestoreThreadStack()
+{
+  WRITE64(LibraryTEB + TEB_STACK_BASE,  ThreadStackBase);
+  WRITE64(LibraryTEB + TEB_STACK_LIMIT, ThreadStackLimit);
+  atomic_signal_fence(memory_order_seq_cst);
+  LibraryStackCaller = 0;
+}
+
 uintptr_t RunOnLibraryStack(LibraryStackFunction function, ...)
 {
   struct StackCall call;
-  uint64_t base;
-  uint64_t limit;
+  uint64_t frame;
+  stack_t state;
 
   call.function = function;
   va_start(call.arguments, function);
 
-  if ((LibraryStackBase  == NULL) ||
-      (LibraryTEB        == NULL) ||
-      (LibraryStackDepth  > 0))
+  // A call left by longjmp() or an exception did not restore the TEB. A call made from the stack of the thread is over
+  // once a later call runs on that stack at or above the frame that made it: a live call has that frame among its
+  // callers. A handler of a signal that comes during a call runs below that frame (before the switch or after the
+  // return) or on the alternate stack, which sigaltstack() tells even inside the stack of the thread. A call made from
+  // another stack (a handler on the alternate stack, a context of swapcontext()) may still be in progress and stays,
+  // as does one left from deeper than the next call: calls run directly then, as nested ones. Not told apart: a context
+  // of swapcontext() on a stack inside the stack of the thread
+
+  frame = (uint64_t)__builtin_frame_address(0);
+
+  if ((LibraryStackCaller != 0) &&
+      (ThreadStackLimit   <= LibraryStackCaller) &&
+      (LibraryStackCaller <= frame) &&
+      (frame < ThreadStackBase) &&
+      (sigaltstack(NULL, &state) == 0) &&
+      ((state.ss_flags & SS_ONSTACK) == 0))
+    RestoreThreadStack();
+
+  if ((LibraryStackBase   == NULL) ||
+      (LibraryTEB         == NULL) ||
+      (LibraryStackCaller != 0))
   {
     call.result = function(call.arguments);
     va_end(call.arguments);
     return call.result;
   }
 
-  base  = READ64(LibraryTEB + TEB_STACK_BASE);
-  limit = READ64(LibraryTEB + TEB_STACK_LIMIT);
+  LibraryStackCaller = frame;
+  atomic_signal_fence(memory_order_seq_cst);
 
   WRITE64(LibraryTEB + TEB_STACK_BASE,  (uint64_t)LibraryStackBase);
   WRITE64(LibraryTEB + TEB_STACK_LIMIT, (uint64_t)LibraryStackLimit);
 
-  LibraryStackDepth ++;
   SwitchLibraryStack(CallOnLibraryStack, &call, LibraryStackBase);
-  LibraryStackDepth --;
-
-  WRITE64(LibraryTEB + TEB_STACK_BASE,  base);
-  WRITE64(LibraryTEB + TEB_STACK_LIMIT, limit);
+  RestoreThreadStack();
 
   va_end(call.arguments);
   return call.result;

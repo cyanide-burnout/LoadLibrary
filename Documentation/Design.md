@@ -228,9 +228,23 @@ the ABI. `PrepareLibraryStack()` prepares the thread and maps its stack once
   libunwind and gdb go from the frames of the DLL (FrameBridge) back to the
   stack of the thread;
 - the stack lies below the stack of the thread: gdb stops a backtrace at a
-  caller whose frame is below the frame it called;
+  caller whose frame is below the frame it called, and `longjmp()` of
+  `_FORTIFY_SOURCE` refuses to jump down to a lower stack;
 - a nested call (a callback of the DLL calls into it again) stays on the same
   stack below the outer frames.
+
+A call left without return (`longjmp()`, an exception, `pthread_exit()`) does
+not restore the TEB. The next call made on the stack of the thread at or above
+the frame of the left one gives the TEB the stack of the thread back and takes
+the stack for Windows code again, as does the exit of the thread before
+`DLL_THREAD_DETACH`. A live call always has that frame among its callers: a
+signal handler that comes during a call runs below it or on the alternate
+stack, which `sigaltstack()` tells. A call left from deeper than the next one
+stays until a call comes at or above its frame, one left from another stack
+(the alternate stack of signals, a context of `swapcontext()`) until the
+thread exits; calls in between run directly, as nested ones. The call is
+marked before the TEB changes and unmarked after it is restored, so a signal
+handler that sees no call sees the TEB of the thread.
 
 Code that reads its frames before it writes them then sees only its own
 earlier frames, whatever the thread did before the call. MSVC code keeps

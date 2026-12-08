@@ -215,7 +215,10 @@ int PrepareLibraryStack();
 // Calls function with the arguments that follow it on the stack of the calling thread for Windows code and returns
 // its result. The function reads them by va_arg() and calls the DLL through pointers declared with LIBRARY_ABI.
 // A call made inside it (a callback of the DLL calls the DLL again) stays on the same stack below its frames.
-// A thread without a stack (no PrepareLibraryStack()) runs the function on the stack of the thread
+// A thread without a stack (no PrepareLibraryStack()) runs the function on the stack of the thread.
+// A call left by longjmp(), an exception or pthread_exit() is over once the next call is made on the stack of the
+// thread at or above its frame, or the thread exits: the TEB gets the stack of the thread back then. One left from
+// another stack (the alternate stack of signals, a context of swapcontext()) stays, later calls run directly
 
 typedef uintptr_t (*LibraryStackFunction)(va_list arguments);
 

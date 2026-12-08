@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
+#include <setjmp.h>
 #include <unistd.h>
 #include <signal.h>
 #include <sys/wait.h>
@@ -242,6 +243,49 @@ static void* RunPlacedStack(void* argument)
     return NULL;
 
   return (void*)CallProbe(probe);
+}
+
+// Calls left without return: by longjmp() from deeper than the next call, by pthread_exit() in a thread, whose exit
+// functions see the TEB of the stack of the thread
+
+static jmp_buf StackJump;
+static __thread int StackLeft = 0;
+static int ExitStack = -1;
+
+static uintptr_t LeaveByJump(va_list arguments)
+{
+  longjmp(StackJump, 1);
+}
+
+static uintptr_t __attribute__((noinline)) LeaveDeep()
+{
+  volatile char pad[4096];
+  pad[0] = 0;
+  return RunOnLibraryStack(LeaveByJump) + pad[0];
+}
+
+static uintptr_t LeaveByExit(va_list arguments)
+{
+  pthread_exit((void*)7);
+}
+
+static void CheckExitStack()
+{
+  uint8_t* block = GetLibraryTEB();
+  uintptr_t frame = (uintptr_t)__builtin_frame_address(0);
+
+  if (StackLeft != 0)
+    ExitStack = (frame < *(uint64_t*)(block + 0x08)) && (frame > *(uint64_t*)(block + 0x10));
+}
+
+static void* RunLeftStack(void* argument)
+{
+  StackLeft = 1;
+
+  if (PrepareLibraryStack() == 0)
+    RunOnLibraryStack(LeaveByExit);
+
+  return NULL;
 }
 
 // Events of TLS callbacks and DllMain of U, W, V (who) with reasons, reported through TEST.dll!Note
@@ -916,6 +960,22 @@ int main(int argc, char** argv)
     CHECK((probe.nested < probe.frame) && (probe.nested > probe.limit));               // nested: same stack, below
     CHECK(probe.traced);                                                               // libgcc goes back to the caller
     CHECK(RunChild((void*)OverflowLibraryStack) == SIGSEGV);                          // Huge() stops at its guard page
+
+    // Calls left without return: the next call runs on the stack for Windows code, the TEB gets the thread back
+
+    pthread_t leaver;
+    void* left;
+    if (setjmp(StackJump) == 0)
+      LeaveDeep();
+    memset(&probe, 0, sizeof(probe));
+    probe.caller = (uintptr_t)CallProbe;
+    CHECK(CallProbe(&probe) == 42);                                                    // after longjmp()
+    CHECK((probe.frame < probe.base) && (probe.frame > probe.limit) && (probe.windows == (void*)probe.limit));
+    CHECK(GetLimitFunction() == before);
+    CHECK(RegisterLibraryThreadExit(CheckExitStack) == 0);
+    pthread_create(&leaver, NULL, RunLeftStack, NULL);
+    pthread_join(leaver, &left);
+    CHECK((left == (void*)7) && (ExitStack == 1));                                    // after pthread_exit()
 
     // Placement: windows of 2 MB with bit 21 set only, 256 KB stacks, in a new thread
 
