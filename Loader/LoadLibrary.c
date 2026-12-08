@@ -38,6 +38,7 @@
 #define IMAGE_DIRECTORY_ENTRY_IMPORT      1
 #define IMAGE_DIRECTORY_ENTRY_BASERELOC   5
 #define IMAGE_DIRECTORY_ENTRY_TLS         9
+#define IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG 10
 #define IMAGE_DIRECTORY_ENTRY_DELAY       13
 
 #define IMAGE_REL_BASED_ABSOLUTE          0
@@ -256,6 +257,21 @@ static __thread uint32_t ThreadGeneration = 0;    // Generation the thread is sy
 static __thread uint64_t ThreadSerial = 0;        // Attachments up to this serial were notified in the thread
 static __thread uint64_t ThreadOwners[TLS_SLOT_COUNT];  // Serial of the module each TLS block was made for
 
+// Stacks for Windows code (RunOnLibraryStack), the settings are read under LibraryLock
+
+#define STACK_ATTEMPT_COUNT               1024
+
+static size_t StackSize = 1 << 20;
+static size_t StackWindow = 2 << 20;
+static LibraryStackPlacement StackPlacement = NULL;
+static void* StackContext = NULL;
+
+static __thread uint8_t* LibraryStackBase = NULL;   // Top of the stack of the thread for Windows code
+static __thread uint8_t* LibraryStackLimit = NULL;  // Its lowest usable address, the guard page is below
+static __thread int LibraryStackDepth = 0;           // Calls of RunOnLibraryStack() in progress
+
+static void ReleaseLibraryStack();
+
 static void CallTLSCallbacks(struct Module* image, uint32_t reason)
 {
   for (uint64_t* callback = image->callbacks; (callback != NULL) && (*callback != 0); callback ++)
@@ -351,6 +367,7 @@ static void ReleaseTEB(void* argument)
 
   pthread_mutex_unlock(&LibraryLock);
 
+  ReleaseLibraryStack();
   free(blocks);
   free(argument);
   LibraryTEB = NULL;
@@ -469,6 +486,194 @@ int PrepareLibraryThread()
   pthread_mutex_unlock(&LibraryLock);
 
   return 0;
+}
+
+int SetLibraryStack(size_t size, size_t window, LibraryStackPlacement function, void* context)
+{
+  if ((size == 0) ||
+      ((window & (window - 1)) != 0) ||
+      (window < size + (size_t)getpagesize()))
+    return -1;
+
+  pthread_mutex_lock(&LibraryLock);
+  StackSize      = size;
+  StackWindow    = window;
+  StackPlacement = function;
+  StackContext   = context;
+  pthread_mutex_unlock(&LibraryLock);
+  return 0;
+}
+
+// The search starts below the lower of the stack of the thread and the place of the next mapping of the kernel, which
+// keeps room for the main stack to grow. A kernel without MAP_FIXED_NOREPLACE takes the address as a hint
+
+static int MapLibraryStack()
+{
+  LibraryStackPlacement function;
+  uintptr_t window;
+  uint8_t* address;
+  uint8_t* result;
+  void* context;
+  size_t length;
+  size_t page;
+  size_t size;
+  int count;
+
+  pthread_mutex_lock(&LibraryLock);
+  size     = StackSize;
+  length   = StackWindow;
+  function = StackPlacement;
+  context  = StackContext;
+  pthread_mutex_unlock(&LibraryLock);
+
+  page = getpagesize();
+  size = ((size + page - 1) & ~(page - 1)) + page;
+
+  if ((result = (uint8_t*)mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)) == MAP_FAILED)
+    return -1;
+
+  munmap(result, size);
+
+  window  = (uintptr_t)__builtin_frame_address(0);
+  window  = ((uintptr_t)result < window) ? (uintptr_t)result : window;
+  window &= ~(length - 1);
+
+  for (count = 0; (count < STACK_ATTEMPT_COUNT) && (window >= 2 * length); )
+  {
+    window -= length;
+
+    if ((function != NULL) &&
+        (function(window, context) == 0))
+      continue;
+
+    address = (uint8_t*)(window + length - size);
+    result  = (uint8_t*)mmap(address, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK | MAP_FIXED_NOREPLACE, -1, 0);
+    count ++;
+
+    if (result == address)
+    {
+      if (mprotect(address, page, PROT_NONE) < 0)
+      {
+        munmap(address, size);
+        return -1;
+      }
+
+      LibraryStackLimit = address + page;
+      LibraryStackBase  = address + size;
+      return 0;
+    }
+
+    if (result != MAP_FAILED)
+      munmap(result, size);
+  }
+
+  return -1;
+}
+
+static void ReleaseLibraryStack()
+{
+  size_t page;
+
+  if (LibraryStackBase != NULL)
+  {
+    page = getpagesize();
+    munmap(LibraryStackLimit - page, LibraryStackBase - LibraryStackLimit + page);
+    LibraryStackBase  = NULL;
+    LibraryStackLimit = NULL;
+  }
+}
+
+int PrepareLibraryStack()
+{
+  if ((PrepareLibraryThread() == 0) &&
+      ((LibraryStackBase != NULL) || (MapLibraryStack() == 0)))
+    return 0;
+
+  return -1;
+}
+
+// Calls function(context) of System V on stack. The frame of the caller stays in rbp and at stack - 8, where the CFI
+// reads it: CFA = [rsp + 8] + 16 during the call, so unwinders go from the frames on stack back to the caller
+
+void SwitchLibraryStack(void (*function)(void* context), void* context, uint8_t* stack) __attribute__((visibility("hidden")));
+
+__asm__
+(
+  ".pushsection .text\n"
+  ".p2align 4\n"
+  ".globl SwitchLibraryStack\n"
+  ".hidden SwitchLibraryStack\n"
+  ".type SwitchLibraryStack, @function\n"
+  "SwitchLibraryStack:\n"
+  ".cfi_startproc\n"
+  "  pushq %rbp\n"
+  ".cfi_adjust_cfa_offset 8\n"
+  ".cfi_rel_offset %rbp, 0\n"
+  "  movq %rsp, %rbp\n"
+  ".cfi_def_cfa_register %rbp\n"
+  "  movq %rbp, -8(%rdx)\n"
+  "  leaq -16(%rdx), %rsp\n"
+  ".cfi_escape 0x0f, 0x05, 0x77, 0x08, 0x06, 0x23, 0x10\n"  // DW_CFA_def_cfa_expression: DW_OP_breg7 8, DW_OP_deref, DW_OP_plus_uconst 16
+  "  movq %rdi, %rax\n"
+  "  movq %rsi, %rdi\n"
+  "  callq *%rax\n"
+  "  movq %rbp, %rsp\n"
+  ".cfi_def_cfa %rsp, 16\n"
+  "  popq %rbp\n"
+  ".cfi_def_cfa %rsp, 8\n"
+  ".cfi_restore %rbp\n"
+  "  retq\n"
+  ".cfi_endproc\n"
+  ".size SwitchLibraryStack, . - SwitchLibraryStack\n"
+  ".popsection\n"
+);
+
+struct StackCall
+{
+  LibraryStackFunction function;
+  va_list arguments;
+  uintptr_t result;
+};
+
+static void CallOnLibraryStack(void* context)
+{
+  struct StackCall* call = (struct StackCall*)context;
+  call->result = call->function(call->arguments);
+}
+
+uintptr_t RunOnLibraryStack(LibraryStackFunction function, ...)
+{
+  struct StackCall call;
+  uint64_t base;
+  uint64_t limit;
+
+  call.function = function;
+  va_start(call.arguments, function);
+
+  if ((LibraryStackBase  == NULL) ||
+      (LibraryTEB        == NULL) ||
+      (LibraryStackDepth  > 0))
+  {
+    call.result = function(call.arguments);
+    va_end(call.arguments);
+    return call.result;
+  }
+
+  base  = READ64(LibraryTEB + TEB_STACK_BASE);
+  limit = READ64(LibraryTEB + TEB_STACK_LIMIT);
+
+  WRITE64(LibraryTEB + TEB_STACK_BASE,  (uint64_t)LibraryStackBase);
+  WRITE64(LibraryTEB + TEB_STACK_LIMIT, (uint64_t)LibraryStackLimit);
+
+  LibraryStackDepth ++;
+  SwitchLibraryStack(CallOnLibraryStack, &call, LibraryStackBase);
+  LibraryStackDepth --;
+
+  WRITE64(LibraryTEB + TEB_STACK_BASE,  base);
+  WRITE64(LibraryTEB + TEB_STACK_LIMIT, limit);
+
+  va_end(call.arguments);
+  return call.result;
 }
 
 // Bumps the generation: every thread synchronizes on its next PrepareLibraryThread()
@@ -905,6 +1110,59 @@ void* GetProcAddress(struct Module* image, const char* name)
   pthread_mutex_unlock(&LibraryLock);
 
   return function;
+}
+
+// SecurityCookie of IMAGE_LOAD_CONFIG_DIRECTORY64 is a VA, relocated with the image; images without a load
+// configuration keep the default cookie of MSVC next to its complement (__security_cookie_complement) in a writable
+// section (a section without IMAGE_SCN_MEM_READ may be PROT_NONE)
+
+#define LOAD_CONFIG_SECURITY_COOKIE       0x58
+#define DEFAULT_SECURITY_COOKIE           0x00002b992ddfa232ULL
+
+uint64_t* GetLibrarySecurityCookie(struct Module* image)
+{
+  struct Layout layout;
+  const uint8_t* section;
+  uint64_t* value;
+  uint64_t* limit;
+  uint8_t* directory;
+  uint64_t cookie;
+  uint32_t characteristics;
+  uint32_t address;
+  uint32_t size;
+
+  if (GetLayout(image->base, image->size, &layout) < 0)
+    return NULL;
+
+  GetDirectory(&layout, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, &address, &size);
+
+  if ((size >= LOAD_CONFIG_SECURITY_COOKIE + 8) &&
+      ((directory = GetAddress(image, address, LOAD_CONFIG_SECURITY_COOKIE + 8)) != NULL) &&
+      (READ32(directory) >= LOAD_CONFIG_SECURITY_COOKIE + 8) &&
+      ((cookie = READ64(directory + LOAD_CONFIG_SECURITY_COOKIE)) != 0) &&
+      ((value = (uint64_t*)GetAddress(image, cookie - (uint64_t)image->base, 8)) != NULL))
+    return value;
+
+  for (section = layout.sections; section < layout.sections + 40 * layout.count; section += 40)
+  {
+    size            = READ32(section + 8);
+    address         = READ32(section + 12);
+    characteristics = READ32(section + 36);
+
+    if (((characteristics & (IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE)) != (IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE)) ||
+        (GetAddress(image, address, size) == NULL))
+      continue;
+
+    value = (uint64_t*)(image->base + ((address + 7) & ~7));
+    limit = (uint64_t*)(image->base + address + size);
+
+    for ( ; value + 2 <= limit; value ++)
+      if ((value[0] ==  DEFAULT_SECURITY_COOKIE) &&
+          (value[1] == ~DEFAULT_SECURITY_COOKIE))
+        return value;
+  }
+
+  return NULL;
 }
 
 static int ApplyRelocations(struct Module* image, struct Layout* layout)

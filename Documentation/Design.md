@@ -8,7 +8,7 @@ Files:
 
 | File | What |
 |---|---|
-| `Loader/LoadLibrary.h` | API: `LoadLibrary`, `GetProcAddress` (also by `LIBRARY_ORDINAL`), `FreeLibrary`, `PatchLibrary`, `PrepareLibraryThread`, `AttachLibrary`, `GetLibraryLastError`, `GetLibraryUnresolvedImports`, `GetLibraryAddressName`, `SetLibraryReport`, providers (`LIBRARY_PROVIDER`, `LIBRARY_IMPORT`, `RegisterLibraryProvider`, `FindLibraryImport`), observers (`LIBRARY_OBSERVER`, `RegisterLibraryObserver`) |
+| `Loader/LoadLibrary.h` | API: `LoadLibrary`, `GetProcAddress` (also by `LIBRARY_ORDINAL`), `FreeLibrary`, `PatchLibrary`, `PrepareLibraryThread`, `PrepareLibraryStack`, `RunOnLibraryStack`, `SetLibraryStack`, `GetLibrarySecurityCookie`, `AttachLibrary`, `GetLibraryLastError`, `GetLibraryUnresolvedImports`, `GetLibraryAddressName`, `SetLibraryReport`, providers (`LIBRARY_PROVIDER`, `LIBRARY_IMPORT`, `RegisterLibraryProvider`, `FindLibraryImport`), observers (`LIBRARY_OBSERVER`, `RegisterLibraryObserver`) |
 | `Loader/LoadLibrary.c` | Loader: mapping, relocations, imports, exports, protections, TEB, TLS, registries of providers and modules |
 | `Loader/Kernel32.c` | KERNEL32.dll functions on top of Linux, the provider registers itself (no header: nothing refers to it) |
 | `Loader/FrameBridge.c` | Optional observer: unwind information of DLLs (`.pdata`) translated into DWARF CFI for libgcc and libunwind, so traces pass through DLL frames |
@@ -212,6 +212,36 @@ one check of a thread-local variable after the first call, so a module can
 call it in each of its entry points.
 
 `PatchLibrary` stays for code that a TEB cannot satisfy.
+
+### Stacks for Windows code
+
+`RunOnLibraryStack(function, ...)` calls `function(va_list)` of System V on a
+stack of the loader for the calling thread, and the function calls the DLL
+through pointers declared with `LIBRARY_ABI`, so the compiler still handles
+the ABI. `PrepareLibraryStack()` prepares the thread and maps its stack once
+(1 MB by default, a guard page below, freed with the TEB). During the call:
+
+- the TEB describes that stack (StackBase, StackLimit), so `__chkstk` probes
+  it and an overflow stops at its guard page;
+- `SwitchLibraryStack` keeps the frame of the caller at the top of the stack
+  and its CFI (`DW_CFA_def_cfa_expression`) reads it there, so libgcc,
+  libunwind and gdb go from the frames of the DLL (FrameBridge) back to the
+  stack of the thread;
+- the stack lies below the stack of the thread: gdb stops a backtrace at a
+  caller whose frame is below the frame it called;
+- a nested call (a callback of the DLL calls into it again) stays on the same
+  stack below the outer frames.
+
+Code that reads its frames before it writes them then sees only its own
+earlier frames, whatever the thread did before the call. MSVC code keeps
+cookie ^ rsp in its frames (/GS), so a DLL that reads such a stale slot sees a
+value that depends on the address of its stack. `SetLibraryStack(size, window,
+function, context)` places the stacks in windows of a power of two that
+`function` accepts, a module can keep the bits of rsp that such a value takes
+in the range it needs. `GetLibrarySecurityCookie()` gives the address of the
+cookie: SecurityCookie of the load configuration, or the default value of MSVC
+next to its complement in a writable section (images without a load
+configuration).
 
 ### Static TLS
 

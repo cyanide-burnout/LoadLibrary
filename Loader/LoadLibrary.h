@@ -1,6 +1,7 @@
 #ifndef LOADLIBRARY_H
 #define LOADLIBRARY_H
 
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <syslog.h>
@@ -77,7 +78,7 @@ void UnregisterLibraryProvider(struct LibraryProvider* provider);
 
 #define LIBRARY_PROVIDER(identifier, module, imports)                                                              \
   static struct LibraryProvider identifier = { module, imports, NULL };                                            \
-  static void __attribute__((constructor)) Register##identifier() { RegisterLibraryProvider(&identifier); }    \
+  static void __attribute__((constructor)) Register##identifier()  { RegisterLibraryProvider(&identifier);   }     \
   static void __attribute__((destructor)) Unregister##identifier() { UnregisterLibraryProvider(&identifier); }
 
 // Lookup in registered providers (step 2), NULL when not found
@@ -156,8 +157,8 @@ void UnregisterLibraryObserver(struct LibraryObserver* observer);
 
 #define LIBRARY_OBSERVER(identifier, function)                                                                     \
   static struct LibraryObserver identifier = { NULL, function };                                                   \
-  static void __attribute__((constructor)) Register##identifier() { RegisterLibraryObserver(&identifier); }    \
-  static void __attribute__((destructor)) Unregister##identifier() { UnregisterLibraryObserver(&identifier); }
+  static void __attribute__((constructor)) Register##identifier()   { RegisterLibraryObserver(&identifier);   }    \
+  static void __attribute__((destructor))  Unregister##identifier() { UnregisterLibraryObserver(&identifier); }
 
 // For observers: DWARF CFI (.eh_frame) of the unwind information of an image, the PE read through resolve() (an RVA
 // of the image to a pointer, NULL when it is out of the file or the image), pointers to code relative to themselves
@@ -190,6 +191,40 @@ void* GetProcAddress(struct Module* image, const char* name);
 // Returns 0 on success
 
 int PrepareLibraryThread();
+
+// Stack of the calling thread for Windows code. RunOnLibraryStack() runs a function on it, the TEB describes it
+// during the call (StackBase, StackLimit), so __chkstk probes it and an overflow stops at its guard page; unwinders
+// (libgcc, libunwind, gdb) go from its frames back to the stack of the thread. Code that reads its frames before it
+// writes them sees there only its own earlier frames, whatever the thread did before the call.
+//
+// SetLibraryStack() sets the size of the stacks and their placement, before the first PrepareLibraryStack() (a thread
+// that already has its stack keeps it). A stack lies at the top of a window of window bytes aligned to it (a power of
+// two, at least the size and a guard page). Windows are tried downwards from the stack of the thread, gdb stops a
+// backtrace at a caller whose frame is below the frame it called; function accepts a window (nonzero) or rejects it,
+// NULL accepts any. By default 1 MB in windows of 2 MB. Returns 0 on success
+
+typedef int (*LibraryStackPlacement)(uintptr_t window, void* context);
+
+int SetLibraryStack(size_t size, size_t window, LibraryStackPlacement function, void* context);
+
+// Prepares the thread (PrepareLibraryThread) and maps its stack (cheap after the first call), the stack is freed with
+// the TEB. Returns 0 on success
+
+int PrepareLibraryStack();
+
+// Calls function with the arguments that follow it on the stack of the calling thread for Windows code and returns
+// its result. The function reads them by va_arg() and calls the DLL through pointers declared with LIBRARY_ABI.
+// A call made inside it (a callback of the DLL calls the DLL again) stays on the same stack below its frames.
+// A thread without a stack (no PrepareLibraryStack()) runs the function on the stack of the thread
+
+typedef uintptr_t (*LibraryStackFunction)(va_list arguments);
+
+uintptr_t RunOnLibraryStack(LibraryStackFunction function, ...);
+
+// Address of the /GS cookie of MSVC in the image: from its load configuration, or the default value next to its
+// complement in the image, where the CRT keeps them (images without a load configuration). NULL when there is none
+
+uint64_t* GetLibrarySecurityCookie(struct Module* image);
 
 // Runs the initialization of the image in the calling thread: dependencies first, then TLS callbacks and DllMain
 // with DLL_PROCESS_ATTACH. LoadLibrary() never runs code of a DLL, a DLL that needs its CRT initialized is

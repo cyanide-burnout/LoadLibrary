@@ -38,6 +38,10 @@ unexpected call is never silent.
 - per-section protections, `PatchLibrary` for a byte pattern found exactly once;
 - a TEB and a PEB per thread on `gs:` (stack bounds, last error, TLS slots),
   so `__chkstk` and friends work as on Windows;
+- a stack per thread for Windows code (`RunOnLibraryStack`): the TEB describes
+  it during the call, its guard page stops an overflow, unwinders go from DLL
+  frames back to the stack of the thread; windows for it chosen by the module
+  (`SetLibraryStack`) and the /GS cookie of an image (`GetLibrarySecurityCookie`);
 - static TLS (`__declspec(thread)`), TLS callbacks, `DllMain` with process and
   thread attach/detach (`AttachLibrary`), the startup of a static MSVC CRT;
 - providers: tables of Win32 functions per DLL name, registered by a

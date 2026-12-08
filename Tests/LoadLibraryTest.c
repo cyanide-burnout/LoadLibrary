@@ -10,6 +10,7 @@
 #include <sys/syscall.h>
 #include <pthread.h>
 #include <semaphore.h>
+#include <unwind.h>
 
 #include "LoadLibrary.h"
 
@@ -148,6 +149,99 @@ static uint32_t LIBRARY_ABI OverflowSmallStack()
   pthread_create(&thread, &attributes, RunSmallStack, (void*)CallHuge);
   pthread_join(thread, &result);
   return 0;
+}
+
+// Stacks for Windows code: where a function run by RunOnLibraryStack() is, what the TEB and Windows code see there,
+// a nested call, the trace of libgcc back to the caller on the stack of the thread
+
+static void* (LIBRARY_ABI *GetLimitFunction)();
+
+struct StackProbe
+{
+  uintptr_t frame;      // Frame of the function on the stack for Windows code
+  uintptr_t nested;     // Frame of a nested call
+  uintptr_t base;       // StackBase and StackLimit of the TEB during the call
+  uintptr_t limit;      //
+  void* windows;        // gs:[0x10] read by Windows code
+  uint32_t big;         // Big(): __chkstk probes 5 pages
+  int traced;           // The trace of libgcc reaches the caller
+  uintptr_t caller;     // Address of the caller
+};
+
+static _Unwind_Reason_Code FindCaller(struct _Unwind_Context* context, void* argument)
+{
+  struct StackProbe* probe = (struct StackProbe*)argument;
+  uintptr_t address = _Unwind_GetIP(context);
+
+  probe->traced |= (address > probe->caller) && (address < probe->caller + 256);
+  return probe->traced ? _URC_END_OF_STACK : _URC_NO_REASON;
+}
+
+static uintptr_t ProbeNested(va_list arguments)
+{
+  struct StackProbe* probe = va_arg(arguments, struct StackProbe*);
+  probe->nested = (uintptr_t)__builtin_frame_address(0);
+  return 7;
+}
+
+static uintptr_t ProbeStack(va_list arguments)
+{
+  struct StackProbe* probe = va_arg(arguments, struct StackProbe*);
+  int value = va_arg(arguments, int);
+  uint8_t* block = GetLibraryTEB();
+
+  probe->frame   = (uintptr_t)__builtin_frame_address(0);
+  probe->base    = *(uint64_t*)(block + 0x08);
+  probe->limit   = *(uint64_t*)(block + 0x10);
+  probe->windows = GetLimitFunction();
+  probe->big     = BigFunction();
+  _Unwind_Backtrace(FindCaller, probe);
+  return value + RunOnLibraryStack(ProbeNested, probe);
+}
+
+static uintptr_t __attribute__((noinline)) CallProbe(struct StackProbe* probe)
+{
+  uintptr_t result = RunOnLibraryStack(ProbeStack, probe, 35);
+  __asm__ volatile ("" ::: "memory");
+  return result;
+}
+
+static uintptr_t CallHugeOnStack(va_list arguments)
+{
+  return HugeFunction();
+}
+
+static uint32_t LIBRARY_ABI OverflowLibraryStack()
+{
+  PrepareLibraryStack();
+  RunOnLibraryStack(CallHugeOnStack);
+  return 0;
+}
+
+static int PlacementCalls = 0;
+
+static int AcceptOddWindow(uintptr_t window, void* context)
+{
+  PlacementCalls ++;
+  return ((window >> 21) & 1) == *(int*)context;
+}
+
+static void* RunPlacedStack(void* argument)
+{
+  struct StackProbe* probe = (struct StackProbe*)argument;
+  int local = 0;
+
+  probe->caller = (uintptr_t)CallProbe;
+
+  // Without a stack the function runs on the stack of the thread
+
+  RunOnLibraryStack(ProbeNested, probe);
+  CHECK((probe->nested < (uintptr_t)&local + 4096) && (probe->nested > (uintptr_t)&local - 65536));
+
+  if (PrepareLibraryStack() < 0)
+    return NULL;
+
+  return (void*)CallProbe(probe);
 }
 
 // Events of TLS callbacks and DllMain of U, W, V (who) with reasons, reported through TEST.dll!Note
@@ -788,6 +882,57 @@ int main(int argc, char** argv)
     CHECK((first != NULL) && (first->mapper == NULL) && (Mapped == 4));
     FreeLibrary(first);
     UnregisterLibraryObserver(&Mapper);
+  }
+
+  // 21. Stacks for Windows code
+
+  fprintf(stderr, "21. Stacks for Windows code\n");
+  {
+    char teb[4096];
+    int local = 0;
+    snprintf(teb, sizeof(teb), "%s/T.dll", argv[1]);
+    module = LoadLibrary(teb, NULL);
+    CHECK(module != NULL);
+
+    BigFunction      = (uint32_t (LIBRARY_ABI *)())GetProcAddress(module, "Big");
+    HugeFunction     = (uint32_t (LIBRARY_ABI *)())GetProcAddress(module, "Huge");
+    GetLimitFunction = (void* (LIBRARY_ABI *)())GetProcAddress(module, "GetLimit");
+
+    CHECK(SetLibraryStack(1 << 20, 1 << 20, NULL, NULL) < 0);                          // no room for the guard page
+    CHECK(SetLibraryStack(1 << 20, 3 << 20, NULL, NULL) < 0);                          // not a power of two
+
+    struct StackProbe probe;
+    memset(&probe, 0, sizeof(probe));
+    probe.caller = (uintptr_t)CallProbe;
+    CHECK(PrepareLibraryStack() == 0);
+    void* before = GetLimitFunction();
+    CHECK(CallProbe(&probe) == 42);                                                    // arguments and result
+    CHECK(GetLimitFunction() == before);                                               // TEB of the thread again
+    CHECK((probe.frame < probe.base) && (probe.frame > probe.limit));                  // on the stack the TEB describes
+    CHECK((probe.base < (uintptr_t)&local) && (probe.base - probe.limit == (1 << 20)));  // below the thread, 1 MB
+    CHECK((probe.base & ((2 << 20) - 1)) == 0);                                        // top of a window of 2 MB
+    CHECK(probe.windows == (void*)probe.limit);                                        // Windows code sees it
+    CHECK(probe.big == 1);                                                             // __chkstk probes it
+    CHECK((probe.nested < probe.frame) && (probe.nested > probe.limit));               // nested: same stack, below
+    CHECK(probe.traced);                                                               // libgcc goes back to the caller
+    CHECK(RunChild((void*)OverflowLibraryStack) == SIGSEGV);                          // Huge() stops at its guard page
+
+    // Placement: windows of 2 MB with bit 21 set only, 256 KB stacks, in a new thread
+
+    int odd = 1;
+    pthread_t worker;
+    void* result;
+    memset(&probe, 0, sizeof(probe));
+    CHECK(SetLibraryStack(256 << 10, 2 << 20, AcceptOddWindow, &odd) == 0);
+    pthread_create(&worker, NULL, RunPlacedStack, &probe);
+    pthread_join(worker, &result);
+    CHECK(result == (void*)42);
+    CHECK((PlacementCalls >= 1) && (((probe.limit >> 21) & 1) == 1) && (probe.base - probe.limit == (256 << 10)));
+    CHECK((probe.base & ((2 << 20) - 1)) == 0);
+    CHECK((probe.frame < probe.base) && (probe.frame > probe.limit) && probe.traced && (probe.big == 1));
+
+    SetLibraryStack(1 << 20, 2 << 20, NULL, NULL);
+    FreeLibrary(module);
   }
 
   // 7. Not a PE file
