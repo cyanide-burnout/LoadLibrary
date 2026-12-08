@@ -4,8 +4,10 @@
 #   WineOracle.py <directory with X.dll, Y.dll, TEST.dll, runner.exe, SEH.dll, MinGW.dll, MSVC.dll> <wine-oracle>
 #
 # The directory gets boundaries.txt (the instructions of X.dll and Y.dll by objdump) and the prefix of Wine when
-# WINEPREFIX is not set. SEH.dll (clang), MinGW.dll (g++ of mingw-w64) and MSVC.dll (clang-cl, xwin) are optional.
-# Known differences are counted, not failed:
+# WINEPREFIX is not set. SEH.dll (clang), MinGW.dll (g++ of mingw-w64) and MSVC.dll (clang-cl, xwin) are optional:
+# BUILT_MODES (set by make wine-oracle) lists the modes whose DLL this make built, the others are skipped even when an
+# older DLL is in the directory (without it a mode runs when its DLL is there); REQUIRED_MODES lists the modes that
+# must run, a skipped one fails; the verdict names the skipped ones. Known differences are counted, not failed:
 #   - __C_specific_handler of Wine gives the __except block 0 in RAX where the code of compilers expects the
 #     exception code (RtlUnwindEx gets it as the value to return), so a result that is the code here is 0 there;
 #   - a filter that continues a noncontinuable exception gets STATUS_NONCONTINUABLE_EXCEPTION, with the first one
@@ -78,6 +80,15 @@ def run(command, directory, environment):
     return process.returncode, [line for line in output.splitlines() if PROTOCOL.match(line)]
 
 
+# The optional modes: the DLL each one runs and what builds it
+
+OPTIONAL = {
+    'clang': ('SEH.dll',   'clang'),
+    'mingw': ('MinGW.dll', 'g++ of mingw-w64'),
+    'msvc':  ('MSVC.dll',  'clang-cl and XWIN'),
+}
+
+
 def known(here, there):
     # The code in RAX of an __except block: the code here, 0 under Wine
     first, second = RESULT.match(here), RESULT.match(there)
@@ -110,20 +121,26 @@ def main():
 
     print('instructions of X.dll and Y.dll: %d' % boundaries(directory))
 
+    built    = os.environ.get('BUILT_MODES')
+    built    = None if (built is None) else built.split()
+    required = os.environ.get('REQUIRED_MODES', '').split()
+    skipped  = []
     failures = 0
 
+    for mode in required:
+        if mode not in OPTIONAL:
+            print('REQUIRED_MODES: %s is not an optional mode (%s)' % (mode, ' '.join(OPTIONAL)))
+            failures += 1
+
     for mode, status_here, status_there in MODES:
-        if (mode == 'clang') and not os.path.exists(os.path.join(directory, 'SEH.dll')):
-            print('%s: skipped, no SEH.dll (clang)' % mode)
-            continue
-
-        if (mode == 'mingw') and not os.path.exists(os.path.join(directory, 'MinGW.dll')):
-            print('%s: skipped, no MinGW.dll (g++ of mingw-w64)' % mode)
-            continue
-
-        if (mode == 'msvc') and not os.path.exists(os.path.join(directory, 'MSVC.dll')):
-            print('%s: skipped, no MSVC.dll (clang-cl and XWIN)' % mode)
-            continue
+        if mode in OPTIONAL:
+            name, toolchain = OPTIONAL[mode]
+            if ((built is not None) and (mode not in built)) or not os.path.exists(os.path.join(directory, name)):
+                note = ', required' if (mode in required) else ''
+                print('%s: skipped, %s is not built (%s)%s' % (mode, name, toolchain, note))
+                skipped.append(mode)
+                failures += 1 if (mode in required) else 0
+                continue
 
         result_here, here   = run([binary, directory, mode], directory, environment)
         result_there, there = run([WINE, 'runner.exe', '.', mode], directory, environment)
@@ -173,8 +190,9 @@ def main():
 
         print('%s: %d lines, %d known differences' % (mode, len(here), count))
 
-    print('wine-oracle: %s' % ('the same' if failures == 0 else '%d differences' % failures))
-    return 1 if failures > 0 else 0
+    verdict = 'the same' if (failures == 0) else '%d failure%s' % (failures, '' if (failures == 1) else 's')
+    print('wine-oracle: %s%s' % (verdict, ' (skipped: %s)' % ', '.join(skipped) if skipped else ''))
+    return 1 if (failures > 0) else 0
 
 
 if __name__ == '__main__':

@@ -60,7 +60,8 @@ Tests/symbolbridge-names: Tests/SymbolBridgeTest.c $(OBJECTS) Loader/SymbolBridg
 # Exception.c against Wine (not part of check): WineOracle.c built for Linux and with mingw as TEST.dll, a DLL of
 # clang with __try/__except/__finally when clang is there, the DLL of C++ exceptions by g++ of mingw when it is there
 # and by clang-cl with the static CRT of MSVC when XWIN names the output of xwin splat (the CRT and SDK of Microsoft),
-# the protocols compared by WineOracle.py
+# the protocols compared by WineOracle.py. Only the modes built here run, the verdict names the skipped ones;
+# REQUIRE lists the optional modes that must run (REQUIRE="clang mingw msvc"), a skipped one fails
 
 MINGW       ?= x86_64-w64-mingw32-gcc
 MINGWXX     ?= x86_64-w64-mingw32-g++
@@ -71,6 +72,8 @@ WINE_ORACLE  = Tests/Wine
 WINE_SEH    := $(if $(shell command -v $(CLANG) 2>/dev/null),$(WINE_ORACLE)/SEH.dll)
 WINE_MINGW  := $(if $(shell command -v $(MINGWXX) 2>/dev/null),$(WINE_ORACLE)/MinGW.dll)
 WINE_MSVC   := $(if $(XWIN),$(WINE_ORACLE)/MSVC.dll)
+WINE_MODES  := $(if $(WINE_SEH),clang) $(if $(WINE_MINGW),mingw) $(if $(WINE_MSVC),msvc)
+REQUIRE     ?=
 
 Tests/wine-oracle: Tests/WineOracle.c $(OBJECTS) Loader/Exception.o
 	$(CC) $(CFLAGS) $^ -lpthread -o $@
@@ -101,7 +104,7 @@ $(WINE_ORACLE)/MSVC.dll: Tests/WineCxx.cpp
 
 wine-oracle: Tests/wine-oracle $(WINE_ORACLE)/TEST.dll $(WINE_ORACLE)/runner.exe $(WINE_SEH) $(WINE_MINGW) $(WINE_MSVC)
 	python3 Tests/LoadLibraryTest.py $(WINE_ORACLE)
-	python3 Tests/WineOracle.py $(WINE_ORACLE) Tests/wine-oracle
+	BUILT_MODES="$(strip $(WINE_MODES))" REQUIRED_MODES="$(REQUIRE)" python3 Tests/WineOracle.py $(WINE_ORACLE) Tests/wine-oracle
 
 # Test DLLs are generated, no Windows toolchain is needed
 

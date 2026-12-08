@@ -906,10 +906,12 @@ guard with and without destructors on the way), and of the same source built
 by clang-cl with the static CRT of MSVC (`/MT /EHsc`, with `XWIN` naming the
 CRT and SDK of Microsoft that `xwin splat` unpacks: `__CxxFrameHandler3` of
 vcruntime, `std::out_of_range` of its STL, the startup of vcruntime and the
-UCRT); `WineOracle.py` compares the two
-line by line: the order of filters, handlers and termination handlers, the
-flags, the fields of the dispatcher context in both phases, the frames,
-results and registers. With Wine 10.0 they are the same but for two
+UCRT); `WineOracle.py` compares the two line by line: the order of filters,
+handlers and termination handlers, the flags, the fields of the dispatcher
+context in both phases, the frames, results and registers. The DLLs of clang,
+MinGW g++ and clang-cl are optional: a mode runs only when `make` built its
+DLL, the verdict names the skipped ones, and `REQUIRE` lists the modes that
+must run (`make wine-oracle REQUIRE="mingw msvc"`). With Wine 10.0 they are the same but for two
 differences of Wine, which the script counts as known: its
 `__C_specific_handler` unwinds to an `__except` block with 0 in RAX, where the
 code of compilers expects the exception code (clang reads `GetExceptionCode()`
@@ -919,9 +921,9 @@ noncontinuable exception continued by a filter has no inner record there,
 where Windows links the first one as its `ExceptionRecord`. An exception of g++
 that leaves the DLL through destructors is compared here only (see Exceptions:
 it ends at the guard here, Wine does not land it); the same exception of MSVC
-is found by the phase 1 of its handler, unwound to the guard and compared. An exception nothing
-handles aborts here and ends in the debugger of Wine; the protocol up to it is
-compared.
+is found by the phase 1 of its handler, unwound to the guard and compared. An
+exception nothing handles aborts here and ends in the debugger of Wine; the
+protocol up to it is compared.
 
 `FrameBridgeTest.c` traces from a callback called by a DLL and from a signal
 handler (`ud2` in a leaf without `.pdata`) through a frame with a frame

@@ -115,7 +115,8 @@ Python script (no Windows toolchain is needed) and runs the tests on them.
 Wine, clang for a DLL with `__try`, g++ of mingw-w64 for a DLL with C++
 exceptions, clang-cl and lld for the same DLL with the static CRT of MSVC when
 `XWIN=` names the output of `xwin splat`, which downloads the CRT and SDK of
-Microsoft under its license).
+Microsoft under its license). Modes whose toolchain is missing are skipped and
+named in the verdict; `REQUIRE="mingw msvc"` makes such a skip a failure.
 
 Using it in a program:
 
