@@ -14,6 +14,28 @@ with no dependencies beyond glibc. Two optional files on top of it,
 the process has them). A third one, `Exception.c`, handles exceptions raised
 and caught inside DLLs.
 
+## The goal
+
+A DLL loaded here should be as native to the process as a shared object
+built by GCC. What Windows describes about a DLL in its own terms is
+translated into the terms of the toolchain the process already has, so the
+tools of the host need to know nothing about PE:
+
+- a call into a DLL is a call through a pointer (`ms_abi`), in the caller's
+  thread;
+- `.pdata` becomes DWARF CFI: libgcc, libunwind and gdb unwind through DLL
+  frames (`FrameBridge.c`);
+- exports and functions become symbols of ld.so: `dladdr`, `dlsym` and gdb
+  name them (`SymbolBridge.c`);
+- Win32 functions a DLL calls are functions of the host behind providers;
+- an exception a DLL does not handle comes out where the host can take it:
+  at a guard (`TryLibraryCall`), or as a report and an abort (`Exception.c`).
+
+Windows is emulated only where Linux has nothing to translate to, and only
+for the frames of DLLs: the TEB on `gs:`, the dispatch of SEH. Wine does the
+opposite: it makes the process a Windows one, with its own loader, unwinder,
+exception dispatch and debugger.
+
 ## Why
 
 - **Wine** runs a DLL in its own process: the caller needs a second process, a
@@ -61,9 +83,10 @@ unexpected call is never silent.
   guard of the host (`TryLibraryCall`) takes what the DLL does not, after its
   frames are unwound; outside of guards such an exception goes to
   `SetUnhandledExceptionFilter`, then is reported and aborts. Checked on
-  generated DLLs and on `__try` code of clang, also against Wine; the C++
-  handlers of real CRTs (`__CxxFrameHandler3`/`4`, MinGW) have not run on it
-  yet;
+  generated DLLs, on `__try` code of clang, on C++ exceptions of MinGW g++
+  (libgcc and libstdc++ as they are) and of the static CRT of MSVC
+  (`__CxxFrameHandler3` in a DLL built by clang-cl), also against Wine;
+  `__CxxFrameHandler4`, whose tables only MSVC emits, has not run on it yet;
 - observers of loads and unloads, and two of them on top: `FrameBridge.c`
   translates the `.pdata` of DLLs into DWARF CFI for libgcc and libunwind, so
   backtraces of fault handlers pass through DLL frames, epilogues included;
@@ -89,7 +112,10 @@ make check
 builds the loader, the tools and the example, generates small test DLLs with a
 Python script (no Windows toolchain is needed) and runs the tests on them.
 `make wine-oracle` compares the exceptions with Wine (it needs mingw-w64 and
-Wine, and clang for a DLL with `__try`).
+Wine, clang for a DLL with `__try`, g++ of mingw-w64 for a DLL with C++
+exceptions, clang-cl and lld for the same DLL with the static CRT of MSVC when
+`XWIN=` names the output of `xwin splat`, which downloads the CRT and SDK of
+Microsoft under its license).
 
 Using it in a program:
 

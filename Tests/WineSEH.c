@@ -13,7 +13,7 @@ __attribute__((noinline)) static void Raise(DWORD code)
   Sink ++;
 }
 
-__attribute__((noinline)) static int Same(DWORD actual, DWORD wanted)
+__attribute__((noinline)) static int MatchCode(DWORD actual, DWORD wanted)
 {
   return actual == wanted;
 }
@@ -40,7 +40,7 @@ __declspec(dllexport) int FilterCode(DWORD code)
     Raise(code);
     return 0;
   }
-  __except (Same(_exception_code(), code))
+  __except (MatchCode(_exception_code(), code))
   {
     return 1;
   }
@@ -54,7 +54,7 @@ __declspec(dllexport) int FilterOther(DWORD code)
     Raise(code);
     return 0;
   }
-  __except (Same(_exception_code(), code + 1))
+  __except (MatchCode(_exception_code(), code + 1))
   {
     return 1;
   }
@@ -75,7 +75,7 @@ __declspec(dllexport) int ContinueCode(DWORD code)
 }
 
 // The order of __finally (abnormal) and __except
-__declspec(dllexport) int FinallyOrder(DWORD code, int* trace)
+__declspec(dllexport) int TraceFinally(DWORD code, int* trace)
 {
   volatile int step = 0;
 

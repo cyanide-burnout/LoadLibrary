@@ -15,7 +15,9 @@
 // it and it returns with the record. Without a guard the exception goes to UnhandledExceptionFilter() of the
 // registered KERNEL32.dll (the filter of SetUnhandledExceptionFilter() decides) and then is reported and aborts the
 // process. DLL code cannot catch what the host raises, the host knows nothing of SEH. An unwind that would cross a
-// frame of the host (but the guard it goes to) aborts as well.
+// frame of the host (but the guard it goes to) aborts as well. An exit unwind (no target frame) ends at the first
+// guard, where the walk of Windows code ends: _Unwind_Resume() of libgcc (MinGW) unwinds so after a cleanup when its
+// own phase 1 found no handler, which is the case of an exception of g++ that a guard takes.
 //
 // Frames of the host are crossed in one case: a handler that runs for the dispatcher. Language handlers are called
 // through a stub whose frame tells the walk which dispatch called it (as the frames of RtlpExecuteHandlerForException
@@ -250,8 +252,9 @@ struct Guard
 
 static __thread struct Guard* Guards = NULL;
 
-// The frame of Unhandled() while it calls the filter of SetUnhandledExceptionFilter(), 0 when none. A position, not a
-// flag: a filter left by longjmp() of the host is over once an exception is raised or a context is restored above it
+// The frame of FilterUnhandledException() while it calls the filter of SetUnhandledExceptionFilter(), 0 when none. A
+// position, not a flag: a filter left by longjmp() of the host is over once an exception is raised or a context is
+// restored above it
 
 static __thread uint64_t Unhandling = 0;
 
@@ -259,17 +262,17 @@ static __thread uint64_t Unhandling = 0;
 // RaiseException(), RtlRaiseException(), RtlUnwindEx() and RtlUnwind() leave the frame of the caller to the dispatcher
 // (they never return, ExceptionContinueExecution restores the context), RtlCaptureContext() returns to it
 
-void LibraryRaiseException() __attribute__((visibility("hidden")));
-void LibraryRaiseRecord() __attribute__((visibility("hidden")));
-void LIBRARY_ABI LibraryUnwind(uint64_t frame, uint64_t target, struct ExceptionRecord* record, uint64_t value, struct Context* context, void* history) __attribute__((visibility("hidden")));
-void LibraryUnwindShort() __attribute__((visibility("hidden")));
-void LibraryCaptureContext() __attribute__((visibility("hidden")));
-int LibraryCaptureGuard(struct Context* context) __attribute__((visibility("hidden"), returns_twice));
-void LibraryRestoreContext(struct Context* context) __attribute__((visibility("hidden"), noreturn));
-uint32_t LibraryCallHandler(struct ExceptionRecord* record, uint64_t frame, struct Context* context, struct DispatcherContext* dispatch, ExceptionRoutine handler, struct Dispatch* owner) __attribute__((visibility("hidden")));
-uint64_t LibraryCallConsolidate(struct Context* context, ConsolidateCallback callback, struct ExceptionRecord* record) __attribute__((visibility("hidden")));
-extern const uint8_t LibraryHandlerReturn[] __attribute__((visibility("hidden")));
-extern const uint8_t LibraryConsolidateReturn[] __attribute__((visibility("hidden")));
+void RaiseLibraryException() __attribute__((visibility("hidden")));
+void RaiseLibraryRecord() __attribute__((visibility("hidden")));
+void LIBRARY_ABI UnwindLibraryFrames(uint64_t frame, uint64_t target, struct ExceptionRecord* record, uint64_t value, struct Context* context, void* history) __attribute__((visibility("hidden")));
+void UnwindShortLibraryFrames() __attribute__((visibility("hidden")));
+void CaptureLibraryContext() __attribute__((visibility("hidden")));
+int CaptureLibraryGuard(struct Context* context) __attribute__((visibility("hidden"), returns_twice));
+void RestoreLibraryContext(struct Context* context) __attribute__((visibility("hidden"), noreturn));
+uint32_t CallLibraryHandler(struct ExceptionRecord* record, uint64_t frame, struct Context* context, struct DispatcherContext* dispatch, ExceptionRoutine handler, struct Dispatch* owner) __attribute__((visibility("hidden")));
+uint64_t CallLibraryConsolidation(struct Context* context, ConsolidateCallback callback, struct ExceptionRecord* record) __attribute__((visibility("hidden")));
+extern const uint8_t ReturnFromLibraryHandler[] __attribute__((visibility("hidden")));
+extern const uint8_t ReturnFromLibraryConsolidation[] __attribute__((visibility("hidden")));
 
 #define CAPTURE(base)                                                                                              \
   "  movq %rax, 0x78(" base ")\n"                                                                                  \
@@ -338,18 +341,18 @@ __asm__
 (
   ".pushsection .text\n"
 
-  ENTRY("LibraryRaiseException", "RaiseFromContext")
-  ENTRY("LibraryRaiseRecord", "RaiseRecordFromContext")
-  ENTRY("LibraryUnwind", "UnwindFromContext")
-  ENTRY("LibraryUnwindShort", "UnwindShortFromContext")
+  ENTRY("RaiseLibraryException", "RaiseFromContext")
+  ENTRY("RaiseLibraryRecord", "RaiseRecordFromContext")
+  ENTRY("UnwindLibraryFrames", "UnwindFromContext")
+  ENTRY("UnwindShortLibraryFrames", "UnwindShortFromContext")
 
   // RtlCaptureContext(rcx), the CONTEXT has to be aligned (FXSAVE)
 
   ".p2align 4\n"
-  ".globl LibraryCaptureContext\n"
-  ".hidden LibraryCaptureContext\n"
-  ".type LibraryCaptureContext, @function\n"
-  "LibraryCaptureContext:\n"
+  ".globl CaptureLibraryContext\n"
+  ".hidden CaptureLibraryContext\n"
+  ".type CaptureLibraryContext, @function\n"
+  "CaptureLibraryContext:\n"
   ".cfi_startproc\n"
   CAPTURE("%rcx")
   "  pushfq\n"
@@ -363,16 +366,16 @@ __asm__
   "  movq %rax, 0xf8(%rcx)\n"
   "  retq\n"
   ".cfi_endproc\n"
-  ".size LibraryCaptureContext, . - LibraryCaptureContext\n"
+  ".size CaptureLibraryContext, . - CaptureLibraryContext\n"
 
-  // LibraryCaptureGuard(rdi) of System V, for TryLibraryCall(): the context of the caller as after the return and 0,
+  // CaptureLibraryGuard(rdi) of System V, for TryLibraryCall(): the context of the caller as after the return and 0,
   // an exception lands there again with 1 in RAX
 
   ".p2align 4\n"
-  ".globl LibraryCaptureGuard\n"
-  ".hidden LibraryCaptureGuard\n"
-  ".type LibraryCaptureGuard, @function\n"
-  "LibraryCaptureGuard:\n"
+  ".globl CaptureLibraryGuard\n"
+  ".hidden CaptureLibraryGuard\n"
+  ".type CaptureLibraryGuard, @function\n"
+  "CaptureLibraryGuard:\n"
   ".cfi_startproc\n"
   CAPTURE("%rdi")
   "  pushfq\n"
@@ -387,17 +390,17 @@ __asm__
   "  xorl %eax, %eax\n"
   "  retq\n"
   ".cfi_endproc\n"
-  ".size LibraryCaptureGuard, . - LibraryCaptureGuard\n"
+  ".size CaptureLibraryGuard, . - CaptureLibraryGuard\n"
 
-  // LibraryRestoreContext(rdi): the registers of the CONTEXT and a jump to its RIP. RIP, RDI and EFLAGS go below the
+  // RestoreLibraryContext(rdi): the registers of the CONTEXT and a jump to its RIP. RIP, RDI and EFLAGS go below the
   // target RSP first, in its red zone, the frames there are gone (no red zone in Windows code, none in a caller of
   // RaiseException() in the host). The CONTEXT is read before RSP moves: below the new RSP a signal may overwrite it
 
   ".p2align 4\n"
-  ".globl LibraryRestoreContext\n"
-  ".hidden LibraryRestoreContext\n"
-  ".type LibraryRestoreContext, @function\n"
-  "LibraryRestoreContext:\n"
+  ".globl RestoreLibraryContext\n"
+  ".hidden RestoreLibraryContext\n"
+  ".type RestoreLibraryContext, @function\n"
+  "RestoreLibraryContext:\n"
   ".cfi_startproc\n"
   ".cfi_undefined %rip\n"
   "  fxrstor 0x100(%rdi)\n"
@@ -429,16 +432,16 @@ __asm__
   "  popfq\n"
   "  jmpq *-24(%rsp)\n"
   ".cfi_endproc\n"
-  ".size LibraryRestoreContext, . - LibraryRestoreContext\n"
+  ".size RestoreLibraryContext, . - RestoreLibraryContext\n"
 
-  // LibraryCallHandler(record, frame, context, dispatch, handler, owner): handler(record, frame, context, dispatch) of
-  // Windows, the owner (struct Dispatch) is at [rsp + 0x28] when the handler returns to LibraryHandlerReturn
+  // CallLibraryHandler(record, frame, context, dispatch, handler, owner): handler(record, frame, context, dispatch) of
+  // Windows, the owner (struct Dispatch) is at [rsp + 0x28] when the handler returns to ReturnFromLibraryHandler
 
   ".p2align 4\n"
-  ".globl LibraryCallHandler\n"
-  ".hidden LibraryCallHandler\n"
-  ".type LibraryCallHandler, @function\n"
-  "LibraryCallHandler:\n"
+  ".globl CallLibraryHandler\n"
+  ".hidden CallLibraryHandler\n"
+  ".type CallLibraryHandler, @function\n"
+  "CallLibraryHandler:\n"
   ".cfi_startproc\n"
   "  pushq %rbp\n"
   ".cfi_adjust_cfa_offset 8\n"
@@ -453,9 +456,9 @@ __asm__
   "  movq %rsi, %rdx\n"
   "  movq %rdi, %rcx\n"
   "  callq *%rax\n"
-  ".globl LibraryHandlerReturn\n"
-  ".hidden LibraryHandlerReturn\n"
-  "LibraryHandlerReturn:\n"
+  ".globl ReturnFromLibraryHandler\n"
+  ".hidden ReturnFromLibraryHandler\n"
+  "ReturnFromLibraryHandler:\n"
   "  movq %rbp, %rsp\n"
   ".cfi_def_cfa_register %rsp\n"
   "  popq %rbp\n"
@@ -463,16 +466,16 @@ __asm__
   ".cfi_restore %rbp\n"
   "  retq\n"
   ".cfi_endproc\n"
-  ".size LibraryCallHandler, . - LibraryCallHandler\n"
+  ".size CallLibraryHandler, . - CallLibraryHandler\n"
 
-  // LibraryCallConsolidate(context, callback, record): callback(record) of Windows, the target CONTEXT of the unwind
-  // is at [rsp + 0x28] when the callback returns to LibraryConsolidateReturn
+  // CallLibraryConsolidation(context, callback, record): callback(record) of Windows, the target CONTEXT of the unwind
+  // is at [rsp + 0x28] when the callback returns to ReturnFromLibraryConsolidation
 
   ".p2align 4\n"
-  ".globl LibraryCallConsolidate\n"
-  ".hidden LibraryCallConsolidate\n"
-  ".type LibraryCallConsolidate, @function\n"
-  "LibraryCallConsolidate:\n"
+  ".globl CallLibraryConsolidation\n"
+  ".hidden CallLibraryConsolidation\n"
+  ".type CallLibraryConsolidation, @function\n"
+  "CallLibraryConsolidation:\n"
   ".cfi_startproc\n"
   "  pushq %rbp\n"
   ".cfi_adjust_cfa_offset 8\n"
@@ -483,9 +486,9 @@ __asm__
   "  subq $0x28, %rsp\n"
   "  movq %rdx, %rcx\n"
   "  callq *%rsi\n"
-  ".globl LibraryConsolidateReturn\n"
-  ".hidden LibraryConsolidateReturn\n"
-  "LibraryConsolidateReturn:\n"
+  ".globl ReturnFromLibraryConsolidation\n"
+  ".hidden ReturnFromLibraryConsolidation\n"
+  "ReturnFromLibraryConsolidation:\n"
   "  movq %rbp, %rsp\n"
   ".cfi_def_cfa_register %rsp\n"
   "  popq %rbp\n"
@@ -493,7 +496,7 @@ __asm__
   ".cfi_restore %rbp\n"
   "  retq\n"
   ".cfi_endproc\n"
-  ".size LibraryCallConsolidate, . - LibraryCallConsolidate\n"
+  ".size CallLibraryConsolidation, . - CallLibraryConsolidation\n"
 
   ".popsection\n"
 );
@@ -530,7 +533,7 @@ static int GetCodeSize(const uint8_t* codes, uint32_t index, uint32_t count)
     return 0;
 
   size = SlotCounts[code] + ((code == UWOP_ALLOC_LARGE) && (info != 0));
-  return (index + size <= count) ? size : 0;
+  return ((index + size) <= count) ? size : 0;
 }
 
 // The exception directory of a mapped image, sorted by BeginAddress
@@ -547,7 +550,7 @@ static const struct RuntimeFunction* GetFunctionTable(uint64_t base, uint32_t* c
   if ((READ32(optional + 108) <= 3) ||
       (address == 0) ||
       (address > size) ||
-      (length > size - address))
+      (length > (size - address)))
     return NULL;
 
   *count = length / sizeof(struct RuntimeFunction);
@@ -991,13 +994,13 @@ static int Step(uint32_t type, struct Context* context, struct DispatcherContext
   if (!IsOnStack(context->Rsp))
     return STEP_BROKEN;
 
-  if (address == (uint64_t)LibraryHandlerReturn)
+  if (address == (uint64_t)ReturnFromLibraryHandler)
   {
     *reference = (void*)READ64(context->Rsp + 0x28);
     return STEP_DISPATCH;
   }
 
-  if (address == (uint64_t)LibraryConsolidateReturn)
+  if (address == (uint64_t)ReturnFromLibraryConsolidation)
   {
     *reference = (void*)READ64(context->Rsp + 0x28);
     return STEP_CONSOLIDATE;
@@ -1072,7 +1075,7 @@ static uint32_t CallHandler(struct ExceptionRecord* record, struct Context* cont
 
   dispatch->outer = Active;
   Active          = dispatch;
-  disposition     = LibraryCallHandler(record, dispatch->context.EstablisherFrame, context, &dispatch->context, dispatch->context.LanguageHandler, dispatch);
+  disposition     = CallLibraryHandler(record, dispatch->context.EstablisherFrame, context, &dispatch->context, dispatch->context.LanguageHandler, dispatch);
   Active          = dispatch->outer;
 
   return disposition;
@@ -1133,9 +1136,9 @@ static void __attribute__((noreturn)) Restore(struct Context* context, struct Ex
   if ((record != NULL) &&
       (record->ExceptionCode == STATUS_UNWIND_CONSOLIDATE) &&
       (record->NumberParameters >= 1))
-    context->Rip = LibraryCallConsolidate(context, (ConsolidateCallback)record->ExceptionInformation[0], record);
+    context->Rip = CallLibraryConsolidation(context, (ConsolidateCallback)record->ExceptionInformation[0], record);
 
-  LibraryRestoreContext(context);
+  RestoreLibraryContext(context);
 }
 
 // Phase 1: handlers of the frames from the raise up, as RtlDispatchException() does
@@ -1244,7 +1247,7 @@ static int DispatchException(struct ExceptionRecord* record, struct Context* ori
   }
 }
 
-static void __attribute__((noreturn)) Unhandled(struct ExceptionRecord* record, struct Context* context)
+static void __attribute__((noreturn)) FilterUnhandledException(struct ExceptionRecord* record, struct Context* context)
 {
   const struct LibraryImport* entry;
   struct ExceptionPointers pointers;
@@ -1275,16 +1278,19 @@ static void __attribute__((noreturn)) Unhandled(struct ExceptionRecord* record, 
 // A guard of the host takes the exception: it gets the record, the frames from the raise are unwound up to it, and
 // UnwindFromContext() lands there (STEP_GUARD) with 1 in RAX
 
-static void __attribute__((noreturn)) Catch(struct ExceptionRecord* record, struct Context* origin, struct Guard* guard)
+static void TakeExceptionRecord(struct LibraryException* exception, const struct ExceptionRecord* record)
 {
-  struct LibraryException* exception = guard->exception;
-
   exception->code    = record->ExceptionCode;
   exception->flags   = record->ExceptionFlags & EXCEPTION_NONCONTINUABLE;
   exception->address = record->ExceptionAddress;
   exception->count   = (record->NumberParameters < EXCEPTION_MAXIMUM_PARAMETERS) ? record->NumberParameters : EXCEPTION_MAXIMUM_PARAMETERS;
 
   memcpy(exception->information, record->ExceptionInformation, exception->count * sizeof(uint64_t));
+}
+
+static void __attribute__((noreturn)) Catch(struct ExceptionRecord* record, struct Context* origin, struct Guard* guard)
+{
+  TakeExceptionRecord(guard->exception, record);
   UnwindFromContext(origin, (uint64_t)guard, guard->context.Rip, record, 1, NULL);
 }
 
@@ -1310,7 +1316,7 @@ static void __attribute__((noreturn)) Raise(struct ExceptionRecord* record, stru
     Catch(record, &frames, guard);
 
   if (result == DISPATCH_UNHANDLED)
-    Unhandled(record, origin);
+    FilterUnhandledException(record, origin);
 
   // A noncontinuable exception continued or a handler that returned something else: Windows raises a new exception
   // from the dispatcher, its search goes through the frames of this one
@@ -1389,12 +1395,16 @@ static void UnwindFromContext(struct Context* context, uint64_t frame, uint64_t 
         Fail(record, "is unwound past a frame of the host");
 
       case STEP_GUARD:
-        if ((uint64_t)reference != frame)
+        if ((frame != 0) && ((uint64_t)reference != frame))
           Fail(record, "is unwound past a frame of the host");
 
-        // The guard of TryLibraryCall() is the target: frames of the host below it are left as by longjmp()
+        // The guard of TryLibraryCall() is the target: frames of the host below it are left as by longjmp(). An exit
+        // unwind ends there too, the guard keeps the record it took in phase 1 or gets the one of the unwind
+        if ((frame == 0) && (((struct Guard*)reference)->exception->code == 0))
+          TakeExceptionRecord(((struct Guard*)reference)->exception, record);
+
         Guards = ((struct Guard*)reference)->outer;
-        ((struct Guard*)reference)->context.Rax = value;
+        ((struct Guard*)reference)->context.Rax = (frame != 0) ? value : 1;
         Restore(&((struct Guard*)reference)->context, NULL);
 
       case STEP_BROKEN:
@@ -1561,7 +1571,7 @@ static uint32_t LIBRARY_ABI __C_specific_handler(struct ExceptionRecord* record,
       return ExceptionContinueExecution;
 
     if (result > 0)
-      LibraryUnwind(frame, base + table->ScopeRecord[index].JumpTarget, record, record->ExceptionCode, dispatch->ContextRecord, dispatch->HistoryTable);
+      UnwindLibraryFrames(frame, base + table->ScopeRecord[index].JumpTarget, record, record->ExceptionCode, dispatch->ContextRecord, dispatch->HistoryTable);
   }
 
   return ExceptionContinueSearch;
@@ -1593,7 +1603,7 @@ uintptr_t TryLibraryCall(struct LibraryException* exception, LibraryCallFunction
 
   va_start(arguments, function);
 
-  if (LibraryCaptureGuard(&guard.context) == 0)
+  if (CaptureLibraryGuard(&guard.context) == 0)
   {
     Guards = &guard;
     result = MakeLibraryCall(CallGuarded, function, &arguments);
@@ -1618,11 +1628,11 @@ uintptr_t TryLibraryCall(struct LibraryException* exception, LibraryCallFunction
 
 static const struct LibraryImport ExceptionImports[] =
 {
-  { "RaiseException",    (void*)LibraryRaiseException },
-  { "RtlRaiseException", (void*)LibraryRaiseRecord    },
-  { "RtlUnwindEx",       (void*)LibraryUnwind         },
-  { "RtlUnwind",         (void*)LibraryUnwindShort    },
-  { "RtlCaptureContext", (void*)LibraryCaptureContext },
+  { "RaiseException",    (void*)RaiseLibraryException    },
+  { "RtlRaiseException", (void*)RaiseLibraryRecord       },
+  { "RtlUnwindEx",       (void*)UnwindLibraryFrames      },
+  { "RtlUnwind",         (void*)UnwindShortLibraryFrames },
+  { "RtlCaptureContext", (void*)CaptureLibraryContext    },
   LIBRARY_IMPORT(RtlRestoreContext),
   LIBRARY_IMPORT(RtlVirtualUnwind),
   LIBRARY_IMPORT(RtlLookupFunctionEntry),

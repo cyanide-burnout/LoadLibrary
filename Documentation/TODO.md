@@ -30,12 +30,13 @@ of what a DLL may need and what it would take, not as work to do.
 
 ### Exceptions (Exception.c)
 
-- **The C++ handlers of real CRTs.** Checked on generated DLLs and on C
-  `__try`/`__except`/`__finally` of clang (`make wine-oracle`) only.
-  `__CxxFrameHandler3`/`4` of a static MSVC CRT and `_GCC_specific_handler` of
-  MinGW use what is there (consolidated unwinds, `RtlPcToFileHeader`,
-  `RtlLookupFunctionEntry`, `RtlVirtualUnwind`), but have not run on it. A
-  real DLL that throws is the test.
+- **`__CxxFrameHandler4` of MSVC.** `_GCC_specific_handler` of MinGW and
+  `__CxxFrameHandler3` of a static MSVC CRT run on it as under Wine
+  (`make wine-oracle`, modes `mingw` and `msvc`, the second built by clang-cl
+  against xwin). `__CxxFrameHandler4` uses the same functions, but has not run
+  on it: its tables come from MSVC alone (`/MT /EHsc`, the default since
+  Visual Studio 2019), clang-cl emits those of FH3. A DLL built by MSVC on
+  Windows closes it, in the same mode.
 - **Dynamic function tables and vectored handlers.** `RtlAddFunctionTable`,
   `RtlInstallFunctionTableCallback` and `AddVectoredExceptionHandler` are not
   there, only for a DLL that generates code or installs such handlers.

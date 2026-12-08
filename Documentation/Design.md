@@ -16,13 +16,42 @@ Files:
 | `Loader/Exception.c` | Optional provider: structured exceptions of Windows x64 raised and handled inside DLLs (`RaiseException`, `RtlUnwindEx`, `RtlVirtualUnwind`, `__C_specific_handler`...), and guards of the host (`TryLibraryCall`) for what DLLs do not handle |
 | `Tests/Kernel32Test.c` | Calls the provider's functions through ms_abi pointers |
 | `Tests/ExceptionTest.c` | Exceptions raised and handled inside a generated DLL: filters, termination handlers, consolidation, nested and collided ones, guards of the host, `RtlVirtualUnwind` |
-| `Tests/WineOracle.c`, `Tests/WineOracle.py` | The same scenarios, `RtlVirtualUnwind` at every instruction of the generated DLLs and a DLL of clang with `__try`/`__except`/`__finally`, run here and under Wine and compared (`make wine-oracle`; `WineGuard.S`, `WineRunner.c`, `WineSEH.c` are the Windows side) |
+| `Tests/WineOracle.c`, `Tests/WineOracle.py` | The same scenarios, `RtlVirtualUnwind` at every instruction of the generated DLLs, a DLL of clang with `__try`/`__except`/`__finally` and a DLL with C++ exceptions built by MinGW g++ and by clang-cl with the static CRT of MSVC, run here and under Wine and compared (`make wine-oracle`; `WineGuard.S`, `WineRunner.c`, `WineSEH.c`, `WineCxx.cpp` are the Windows side) |
 | `Tests/FrameBridgeTest.c` | Traces from a callback and from a signal handler through DLL frames, with libgcc, libunwind and a baseline without the bridge |
 | `Tests/SymbolBridgeTest.c` | `dladdr`, `dlsym`, `dl_iterate_phdr` on wrapped images, a trace named by `dladdr` alone |
 | `Tests/LoadLibraryTest.py`, `Tests/LoadLibraryTest.c` | Generator of small test DLLs (no Windows toolchain needed) and the test of the loader on them |
 | `Tools/LibraryCheck.c`, `Tools/LibraryCheck.py` | `loadlibrary-check` (does the DLL load, what is unresolved, does `DllMain` pass) and the static check of what the needed exports reach |
 | `Examples/Call.c` | The smallest use: load a DLL, call an export |
 | `Documentation/TODO.md` | Known gaps and how to close them |
+
+## The goal: a DLL native to the process
+
+The loader does not make the process a Windows one. It makes a DLL a part of
+a Linux process built by GCC, as native as a shared object: what Windows
+describes about a DLL in its own terms is translated into the terms of the
+toolchain the process already has, and the tools of the host need to know
+nothing about PE.
+
+| Windows describes | Here it becomes | By |
+|---|---|---|
+| Exports and their calling convention | Pointers to functions called with `ms_abi` | the loader, `LIBRARY_ABI` |
+| `.pdata` and `UNWIND_INFO` | DWARF CFI for libgcc, libunwind and gdb | `FrameBridge.c` |
+| Exports and functions of `.pdata` | Symbols of an ELF object of ld.so for `dladdr`, `dlsym` and gdb | `SymbolBridge.c` |
+| Imports of Win32 | Functions of the host behind providers | `Kernel32.c`, providers |
+| An exception the DLL does not handle | The record at a guard of the host, or a report and an abort | `Exception.c`, `TryLibraryCall` |
+
+Windows is emulated only where Linux has nothing to translate to, and only
+for the frames of DLLs: the TEB and the PEB on `gs:`, the dispatch of SEH
+over the frames of DLLs with their own language handlers. Even there the edge
+is translated: what leaves the frames of DLLs leaves as something the host
+knows (a return from a guard, a report and an abort), and the unwinders of the
+host walk the same frames the dispatch of SEH does.
+
+That is the difference from Wine, which makes the process a Windows one, with
+its own loader, unwinder, exception dispatch and debugger, and from
+taviso/loadlibrary, which emulates Win32 around one DLL (below). A change is
+measured by whether it makes a DLL more native to the process, not by how much
+of Windows it adds.
 
 ## Why not Wine, and why not taviso/loadlibrary
 
@@ -72,6 +101,10 @@ To see on which side a DLL is, run the tools of Assessing a new DLL below:
   exports in normal work (not only from `__report_gsfailure`): exceptions,
   link `Exception.c`; a `__try` that has to catch a fault of the processor:
   Wine;
+- imports of `msvcrt.dll` from a DLL of MinGW: its static libgcc and
+  libstdc++ call a few functions of memory and strings in normal work (stdio
+  only to report `std::terminate`), a provider of the host covers them, as
+  the one in `Tests/WineOracle.c`;
 - file, registry or console functions reachable from the exports: Wine, unless
   a few of them are worth a provider;
 - only computation, the heap, synchronization, time and the startup of a
@@ -292,7 +325,10 @@ attach, after it on detach). Afterwards:
 
 The startup code of a statically linked MSVC CRT works on the functions of
 `Kernel32.c` below: checked on a real DLL, its `DllMain` returns TRUE, and the
-exports compute the same results after it as before it, also in a new thread.
+exports compute the same results after it as before it, also in a new thread;
+and on a DLL built by clang-cl against the CRT of a current MSVC (vcruntime and
+the UCRT, `WineCxx.cpp`), whose static constructor and C++ exceptions run as
+under Wine, in threads too.
 
 ## What DLLs it can load
 
@@ -538,6 +574,18 @@ parameters (the object of a C++ exception, `0xe06d7363`) point into frames
 that are gone by the return. `TryLibraryCall` is a weak reference in
 `LoadLibrary.h`, NULL when `Exception.c` is not linked.
 
+An exit unwind (`RtlUnwindEx` without a target frame) ends at the first guard
+too, where the walk of Windows code ends, and the guard keeps the record it
+took (or gets the one of the unwind); without a guard it aborts at the first
+frame of the host. That is how an exception of g++ (MinGW) gets to a guard
+through destructors: libgcc runs a cleanup by landing in its frame, then
+`_Unwind_Resume` goes on with an exit unwind, because the target it resumes
+to is the one its own phase 1 found, and there was none. Windows has no place
+for such an unwind to land; under Wine the guard gets an access violation
+after the first destructor, or the process crashes. Here the guard gets the
+exception of g++ (`0x20474343`, the object in the first parameter) after all
+destructors ran.
+
 Limits:
 
 - faults of the processor (SIGSEGV, SIGFPE, SIGILL) are not exceptions, they
@@ -555,9 +603,12 @@ Limits:
   the frames of the call do not handle, reported as unhandled with
   `EXCEPTION_STACK_INVALID` (in Windows it would go on as a nested one),
   unless it calls through a guard;
-- checked on generated DLLs (see Verification). The C++ handlers of MSVC
-  (`__CxxFrameHandler3`, `__CxxFrameHandler4`) and of MinGW have not run on
-  it yet.
+- checked on generated DLLs, on `__try` code of clang, on C++ of MinGW g++
+  (`_GCC_specific_handler` of libgcc, `__gxx_personality_seh0` of
+  libstdc++) and on C++ of the static CRT of MSVC (`__CxxFrameHandler3` of
+  vcruntime in a DLL built by clang-cl), also against Wine (see
+  Verification). `__CxxFrameHandler4` has not run on it: only MSVC itself
+  emits its tables, clang-cl emits those of `__CxxFrameHandler3`.
 
 ## Assessing a new DLL
 
@@ -706,8 +757,12 @@ Implemented now in `Kernel32.c`:
   and `FlsFree` hands the value of each to the callback; reading takes no lock;
 - modules: `GetModuleHandleA`, `GetModuleHandleW`, `GetProcAddress` (emulated
   KERNEL32.dll and loaded images), `GetModuleFileNameA`,
-  `DisableThreadLibraryCalls`;
-- startup of the CRT: `GetCommandLineA`, `GetStartupInfoA`,
+  `DisableThreadLibraryCalls`, `LoadLibraryExW` and `FreeLibrary` (KERNEL32
+  alone: the CRT of a current MSVC looks so for functions of newer Windows in
+  `api-ms-win-core-*` and `kernel32`, and falls back to what it imports);
+- startup of the CRT: `GetCommandLineA`, `GetCommandLineW`, `GetStartupInfoA`,
+  `GetStartupInfoW`, `InitializeSListHead` and `InterlockedFlushSList` (the
+  list of `type_info` names of vcstartup, nothing pushes to it here),
   `GetEnvironmentStrings`, `GetEnvironmentStringsW`, `FreeEnvironmentStringsA`,
   `FreeEnvironmentStringsW`, `EncodePointer`, `DecodePointer`,
   `SetUnhandledExceptionFilter`, `UnhandledExceptionFilter`, `ExitProcess`
@@ -840,8 +895,18 @@ mingw-w64 and Wine, clang for the last part). Built for Linux and as
 every instruction of `X.dll` and `Y.dll` (the handler and its data, the
 frame, every nonvolatile register, the context pointers), of
 `RtlCaptureContext` and `RtlRestoreContext`, of the filter of
-`SetUnhandledExceptionFilter`, and of a DLL built by clang with
-`__try`/`__except`/`__finally` and no CRT; `WineOracle.py` compares the two
+`SetUnhandledExceptionFilter`, of a DLL built by clang with
+`__try`/`__except`/`__finally` and no CRT, and of a DLL built by MinGW g++
+with its static libgcc and libstdc++ (C++ `throw` through destructors,
+`catch` that does not match, rethrow, a new exception thrown from a `catch`
+block, an exception thrown and caught in a destructor during an unwind,
+`std::out_of_range` of libstdc++, the static constructor of its CRT, the same
+in two threads and on a stack of the loader, and exceptions that leave it to a
+guard with and without destructors on the way), and of the same source built
+by clang-cl with the static CRT of MSVC (`/MT /EHsc`, with `XWIN` naming the
+CRT and SDK of Microsoft that `xwin splat` unpacks: `__CxxFrameHandler3` of
+vcruntime, `std::out_of_range` of its STL, the startup of vcruntime and the
+UCRT); `WineOracle.py` compares the two
 line by line: the order of filters, handlers and termination handlers, the
 flags, the fields of the dispatcher context in both phases, the frames,
 results and registers. With Wine 10.0 they are the same but for two
@@ -851,8 +916,12 @@ code of compilers expects the exception code (clang reads `GetExceptionCode()`
 there from RAX; `RtlUnwindEx` gets it as the value to return), so the code is
 0 in such a block under Wine; and the `STATUS_NONCONTINUABLE_EXCEPTION` of a
 noncontinuable exception continued by a filter has no inner record there,
-where Windows links the first one as its `ExceptionRecord`. An exception nothing handles aborts here and ends in the
-debugger of Wine; the protocol up to it is compared.
+where Windows links the first one as its `ExceptionRecord`. An exception of g++
+that leaves the DLL through destructors is compared here only (see Exceptions:
+it ends at the guard here, Wine does not land it); the same exception of MSVC
+is found by the phase 1 of its handler, unwound to the guard and compared. An exception nothing
+handles aborts here and ends in the debugger of Wine; the protocol up to it is
+compared.
 
 `FrameBridgeTest.c` traces from a callback called by a DLL and from a signal
 handler (`ud2` in a leaf without `.pdata`) through a frame with a frame

@@ -1,9 +1,11 @@
 // Exception.c against Wine: the scenarios of ExceptionTest.c on Y.dll, RtlLookupFunctionEntry() and RtlVirtualUnwind()
 // at every instruction of X.dll and Y.dll, RtlCaptureContext() and RtlRestoreContext(), the filter of
-// SetUnhandledExceptionFilter() and a DLL with __try/__except/__finally built by clang (WineSEH.c), written as a
-// protocol: addresses relative to the images, frames relative to the first frame of a scenario. The same source is
-// built for Linux against LoadLibrary with Exception.c, and with mingw as TEST.dll for Wine, which Y.dll imports
-// (WineRunner.c calls Run, WineGuard.S is the guard of the host there). WineOracle.py runs both and compares.
+// SetUnhandledExceptionFilter(), a DLL with __try/__except/__finally built by clang (WineSEH.c) and a DLL with C++
+// exceptions (WineCxx.cpp) built by MinGW g++ (MinGW.dll, imports msvcrt.dll from a provider here) and by clang-cl with
+// the static CRT of MSVC (MSVC.dll), written as a protocol: addresses relative to the images, frames relative to the
+// first frame of a scenario. The same source is built for Linux against LoadLibrary with Exception.c, and with mingw
+// as TEST.dll for Wine, which Y.dll imports (WineRunner.c calls Run, WineGuard.S is the guard of the host there).
+// WineOracle.py runs both and compares.
 //
 // Not in the protocol: the address of an exception raised by RaiseException() and the context its filters get. In
 // Windows RaiseException() raises from a frame of its own, so both point inside KERNELBASE!RaiseException; here they
@@ -11,7 +13,7 @@
 //
 //   wine-oracle <directory> <mode>          (Linux)
 //   wine runner.exe <directory> <mode>      (Wine, in the directory of TEST.dll)
-//   mode: main | unhandled | search | continue | escape | clang
+//   mode: main | unhandled | search | continue | escape | clang | mingw | msvc
 
 #ifndef ORACLE_WINDOWS
 #define _GNU_SOURCE
@@ -195,29 +197,29 @@ static void Put(const char* format, ...)
   }
 
   length = strlen(line);
-  if (LogLength + length < sizeof(Log))
+  if ((LogLength + length) < sizeof(Log))
   {
     memcpy(Log + LogLength, line, length + 1);
     LogLength += length;
   }
 }
 
-static char* Name()
+static char* TakeName()
 {
   return Names[NameIndex ++ & 15];
 }
 
 // An address: inside X.dll or Y.dll by RVA, 0, or "-" (the host, the system, anything else)
 
-static const char* Where(uint64_t address)
+static const char* NameAddress(uint64_t address)
 {
-  char* name = Name();
+  char* name = TakeName();
 
   if (address == 0)
     strcpy(name, "0");
-  else if (address - (uint64_t)YBase < YSize)
+  else if ((address - (uint64_t)YBase) < YSize)
     sprintf(name, "Y+%llx", (unsigned long long)(address - (uint64_t)YBase));
-  else if ((XBase != NULL) && (address - (uint64_t)XBase < XSize))
+  else if ((XBase != NULL) && ((address - (uint64_t)XBase) < XSize))
     sprintf(name, "X+%llx", (unsigned long long)(address - (uint64_t)XBase));
   else
     strcpy(name, "-");
@@ -225,31 +227,31 @@ static const char* Where(uint64_t address)
   return name;
 }
 
-static const char* Signed(const char* prefix, int64_t value)
+static const char* NameOffset(const char* prefix, int64_t value)
 {
-  char* name = Name();
+  char* name = TakeName();
   sprintf(name, "%s%c%llx", prefix, (value < 0) ? '-' : '+', (unsigned long long)((value < 0) ? -value : value));
   return name;
 }
 
 // A frame relative to the first one of the scenario (or of the guard it is in)
 
-static const char* Frame(uint64_t frame)
+static const char* NameFrame(uint64_t frame)
 {
   if (FrameBase == 0)
     FrameBase = frame;
 
-  return Signed("F", (int64_t)(frame - FrameBase));
+  return NameOffset("F", (int64_t)(frame - FrameBase));
 }
 
-static const char* Parameter(uint64_t value)
+static const char* NameParameter(uint64_t value)
 {
   char* name;
 
-  if ((value - (uint64_t)YBase < YSize) || ((XBase != NULL) && (value - (uint64_t)XBase < XSize)))
-    return Where(value);
+  if (((value - (uint64_t)YBase) < YSize) || ((XBase != NULL) && ((value - (uint64_t)XBase) < XSize)))
+    return NameAddress(value);
 
-  name = Name();
+  name = TakeName();
   sprintf(name, "%llx", (unsigned long long)value);
   return name;
 }
@@ -261,7 +263,7 @@ static void PutRecord(const char* who, const struct ExceptionRecord* record)
   Put("  %s code=%x flags=%x params=%u", who, record->ExceptionCode, record->ExceptionFlags, record->NumberParameters);
 
   for (index = 0; (index < record->NumberParameters) && (index < 4); index ++)
-    Put(" p%u=%s", index, Parameter(record->ExceptionInformation[index]));
+    Put(" p%u=%s", index, NameParameter(record->ExceptionInformation[index]));
 
   if (record->ExceptionRecord != NULL)
     Put(" chained=%x/%x", record->ExceptionRecord->ExceptionCode, record->ExceptionRecord->ExceptionFlags);
@@ -290,14 +292,14 @@ static __thread int TakenSet;
 
 // The filter of the scope of GuardCall (WineGuard.S), under __C_specific_handler
 
-int32_t GuardFilter(struct ExceptionPointers* pointers, uint64_t frame)
+int32_t FilterGuardCall(struct ExceptionPointers* pointers, uint64_t frame)
 {
   Taken    = *pointers->ExceptionRecord;
   TakenSet = 1;
   return 1;
 }
 
-static int64_t PlatformGuard(void* function, int64_t value1, int64_t value2, int64_t value3, struct Caught* caught)
+static int64_t RunUnderGuard(void* function, int64_t value1, int64_t value2, int64_t value3, struct Caught* caught)
 {
   struct ExceptionRecord saved = Taken;
   int set = TakenSet;
@@ -334,7 +336,7 @@ static uintptr_t CallTarget(va_list arguments)
   return function(value1, value2, value3);
 }
 
-static int64_t PlatformGuard(void* function, int64_t value1, int64_t value2, int64_t value3, struct Caught* caught)
+static int64_t RunUnderGuard(void* function, int64_t value1, int64_t value2, int64_t value3, struct Caught* caught)
 {
   struct LibraryException exception;
   int64_t result;
@@ -365,7 +367,7 @@ static int64_t Guard(void* function, int64_t value1, int64_t value2, int64_t val
   int64_t result;
 
   FrameBase = 0;
-  result    = PlatformGuard(function, value1, value2, value3, &caught);
+  result    = RunUnderGuard(function, value1, value2, value3, &caught);
   FrameBase = outer;
 
   Put("  %s result=%llx", label, (unsigned long long)result);
@@ -375,7 +377,7 @@ static int64_t Guard(void* function, int64_t value1, int64_t value2, int64_t val
 
     Put(" taken code=%x flags=%x params=%u", caught.code, caught.flags, caught.count);
     for (index = 0; (index < caught.count) && (index < 3); index ++)
-      Put(" p%u=%s", index, Parameter(caught.information[index]));
+      Put(" p%u=%s", index, NameParameter(caught.information[index]));
   }
   Put("\n");
 
@@ -394,7 +396,7 @@ EXPORT int32_t ABI Filter(struct ExceptionPointers* pointers, uint64_t frame)
   struct ExceptionRecord* record = pointers->ExceptionRecord;
 
   PutRecord("filter", record);
-  Put("    frame=%s\n", Frame(frame));
+  Put("    frame=%s\n", NameFrame(frame));
 
   switch (record->ExceptionCode)
   {
@@ -416,13 +418,13 @@ EXPORT int32_t ABI Filter(struct ExceptionPointers* pointers, uint64_t frame)
 EXPORT int32_t ABI RelayFilter(struct ExceptionPointers* pointers, uint64_t frame)
 {
   PutRecord("relayfilter", pointers->ExceptionRecord);
-  Put("    frame=%s\n", Frame(frame));
+  Put("    frame=%s\n", NameFrame(frame));
   return pointers->ExceptionRecord->ExceptionCode == CODE_COLLIDE;
 }
 
 EXPORT void ABI Finally(uint8_t abnormal, uint64_t frame)
 {
-  Put("  finally abnormal=%d frame=%s\n", abnormal, Frame(frame));
+  Put("  finally abnormal=%d frame=%s\n", abnormal, NameFrame(frame));
 
   if (abnormal && Collide)
   {
@@ -440,12 +442,12 @@ EXPORT uint32_t ABI Handler(struct ExceptionRecord* record, uint64_t frame, stru
   PutRecord("handler", record);
   // The context of the raise (arg.rip in phase 1) is not compared, the one RtlUnwindEx() got is
   Put("    frame=%s pc=%s base=%s entry=%x lang=%s data=%s scope=%u target=%s same=%d ctx.rip=%s ctx.rsp=%s arg.rip=%s\n",
-      Frame(frame), Where(dispatch->ControlPc), Where(dispatch->ImageBase),
+      NameFrame(frame), NameAddress(dispatch->ControlPc), NameAddress(dispatch->ImageBase),
       (dispatch->FunctionEntry != NULL) ? dispatch->FunctionEntry->BeginAddress : 0,
-      Where((uint64_t)dispatch->LanguageHandler), Where((uint64_t)dispatch->HandlerData), dispatch->ScopeIndex,
-      unwinding ? Where(dispatch->TargetIp) : "n/a", dispatch->EstablisherFrame == frame,
-      Where(dispatch->ContextRecord->Rip), Signed("frame", (int64_t)(dispatch->ContextRecord->Rsp - frame)),
-      unwinding ? Where(context->Rip) : "n/a");
+      NameAddress((uint64_t)dispatch->LanguageHandler), NameAddress((uint64_t)dispatch->HandlerData), dispatch->ScopeIndex,
+      unwinding ? NameAddress(dispatch->TargetIp) : "n/a", dispatch->EstablisherFrame == frame,
+      NameAddress(dispatch->ContextRecord->Rip), NameOffset("frame", (int64_t)(dispatch->ContextRecord->Rsp - frame)),
+      unwinding ? NameAddress(context->Rip) : "n/a");
 
   if (unwinding)
     return 1;
@@ -465,7 +467,7 @@ EXPORT uint32_t ABI Handler(struct ExceptionRecord* record, uint64_t frame, stru
   return 1;
 }
 
-static int64_t ABI HostRaise(int64_t value1, int64_t value2, int64_t value3)
+static int64_t ABI RaiseFromHost(int64_t value1, int64_t value2, int64_t value3)
 {
   static const uint64_t parameters[2] = { 0x1234, 0x5678 };
 
@@ -476,7 +478,7 @@ static int64_t ABI HostRaise(int64_t value1, int64_t value2, int64_t value3)
 
 // Scenarios of ExceptionTest.c
 
-static void Scenario(const char* name)
+static void BeginScenario(const char* name)
 {
   Put("== %s\n", name);
   FrameBase = 0;
@@ -484,64 +486,64 @@ static void Scenario(const char* name)
   Collide   = 0;
 }
 
-static void Result(int64_t value)
+static void PutResult(int64_t value)
 {
   Put("  result %llx\n", (unsigned long long)value);
 }
 
 static void RunScenarios()
 {
-  Scenario("caught");
-  Result(Guarded((int64_t)Middle, CODE_CAUGHT, 0));
+  BeginScenario("caught");
+  PutResult(Guarded((int64_t)Middle, CODE_CAUGHT, 0));
 
-  Scenario("continue");
-  Result(Guarded((int64_t)Middle, CODE_CONTINUE, 0));
+  BeginScenario("continue");
+  PutResult(Guarded((int64_t)Middle, CODE_CONTINUE, 0));
 
-  Scenario("noncontinuable");
-  Result(Guarded((int64_t)Middle, CODE_NONCONTINUABLE, FLAG_NONCONTINUABLE));
+  BeginScenario("noncontinuable");
+  PutResult(Guarded((int64_t)Middle, CODE_NONCONTINUABLE, FLAG_NONCONTINUABLE));
 
-  Scenario("relay");
-  Result(Guarded((int64_t)Relay, CODE_COLLIDE, 0));
+  BeginScenario("relay");
+  PutResult(Guarded((int64_t)Relay, CODE_COLLIDE, 0));
 
-  Scenario("consolidate");
-  Result(Guarded((int64_t)Catcher, CODE_CONSOLIDATE, 0));
+  BeginScenario("consolidate");
+  PutResult(Guarded((int64_t)Catcher, CODE_CONSOLIDATE, 0));
 
-  Scenario("rethrow");
+  BeginScenario("rethrow");
   Rethrow = 1;
-  Result(Guarded((int64_t)Catcher, CODE_CONSOLIDATE, 0));
+  PutResult(Guarded((int64_t)Catcher, CODE_CONSOLIDATE, 0));
 
-  Scenario("nested");
-  Result(Guarded((int64_t)Nested, CODE_OUTER, 0));
+  BeginScenario("nested");
+  PutResult(Guarded((int64_t)Nested, CODE_OUTER, 0));
 
-  Scenario("collided");
+  BeginScenario("collided");
   Collide = 1;
-  Result(Guarded((int64_t)Relay, CODE_COLLIDE, 0));
+  PutResult(Guarded((int64_t)Relay, CODE_COLLIDE, 0));
 
-  Scenario("guard unhandled");
+  BeginScenario("guard unhandled");
   Guard(Middle, CODE_UNHANDLED, 0, 0, "guard");
 
-  Scenario("guard continue");
+  BeginScenario("guard continue");
   Guard((void*)Guarded, (int64_t)Middle, CODE_CONTINUE, 0, "guard");
 
-  Scenario("guard caught");
+  BeginScenario("guard caught");
   Guard((void*)Guarded, (int64_t)Middle, CODE_CAUGHT, 0, "guard");
 
-  Scenario("guard rethrow");
+  BeginScenario("guard rethrow");
   Rethrow = 1;
   Guard(Catcher, CODE_CONSOLIDATE, 0, 0, "guard");
 
-  Scenario("guard nested");
+  BeginScenario("guard nested");
   Guard(Nested, CODE_OUTER, 0, 0, "guard");
 
-  Scenario("guard collided");
+  BeginScenario("guard collided");
   Collide = 1;
   Guard(Relay, CODE_COLLIDE, 0, 0, "guard");
 
-  Scenario("guard in filter");
+  BeginScenario("guard in filter");
   Guard((void*)Guarded, (int64_t)Middle, CODE_GUARD, 0, "guard");
 
-  Scenario("guard host");
-  Guard((void*)HostRaise, 0, 0, 0, "guard");
+  BeginScenario("guard host");
+  Guard((void*)RaiseFromHost, 0, 0, 0, "guard");
 }
 
 // RtlCaptureContext() and RtlRestoreContext()
@@ -605,14 +607,14 @@ static void __attribute__((noinline)) CheckRestore()
 
 static uint64_t Stack[1024] __attribute__((aligned(16)));
 
-static const char* Slot(uint64_t value)
+static const char* NameSlot(uint64_t value)
 {
   char* name;
 
-  if (value - (uint64_t)Stack < sizeof(Stack))
-    return Signed("S", (int64_t)(value - (uint64_t)Stack));
+  if ((value - (uint64_t)Stack) < sizeof(Stack))
+    return NameOffset("S", (int64_t)(value - (uint64_t)Stack));
 
-  name = Name();
+  name = TakeName();
   sprintf(name, "%llx", (unsigned long long)value);
   return name;
 }
@@ -665,7 +667,7 @@ static void Sweep(const char* directory)
 
   image    = 1;
   function = XRtlLookupFunctionEntry((uint64_t)(YBase + 0x10), &image, NULL);
-  Put("  header: entry=%d base=%s\n", function != NULL, Where(image));
+  Put("  header: entry=%d base=%s\n", function != NULL, NameAddress(image));
 
   image    = 1;
   data     = malloc(64);
@@ -683,7 +685,7 @@ static void Sweep(const char* directory)
 
     if (function == NULL)
     {
-      Put("  %s none base=%s\n", Where(address), Where(image));
+      Put("  %s none base=%s\n", NameAddress(address), NameAddress(image));
       continue;
     }
 
@@ -694,32 +696,32 @@ static void Sweep(const char* directory)
     handler = XRtlVirtualUnwind(1, image, address, function, &context, &data, &frame, &pointers);
 
     Put("  %s fn=%x..%x eh=%s data=%s frame=%s rip=%s rsp=%s rbp=%s rbx=%llx rsi=%llx rdi=%llx r12=%llx r13=%llx r14=%llx r15=%llx",
-        Where(address), function->BeginAddress, function->EndAddress, Where(handler), (handler != 0) ? Where((uint64_t)data) : "n/a",
-        Slot(frame), Slot(context.Rip), Slot(context.Rsp), Slot(context.Rbp),
+        NameAddress(address), function->BeginAddress, function->EndAddress, NameAddress(handler), (handler != 0) ? NameAddress((uint64_t)data) : "n/a",
+        NameSlot(frame), NameSlot(context.Rip), NameSlot(context.Rsp), NameSlot(context.Rbp),
         (unsigned long long)context.Rbx, (unsigned long long)context.Rsi, (unsigned long long)context.Rdi,
         (unsigned long long)context.R12, (unsigned long long)context.R13, (unsigned long long)context.R14,
         (unsigned long long)context.R15);
 
     for (index = 6; index < 16; index ++)
-      if ((context.Xmm[index].Low != (uint64_t)(0x600 + index)) || (context.Xmm[index].High != 0x700 + index))
+      if ((context.Xmm[index].Low != (uint64_t)(0x600 + index)) || (context.Xmm[index].High != (0x700 + index)))
         Put(" xmm%d=%llx:%llx", index, (unsigned long long)context.Xmm[index].Low, (unsigned long long)context.Xmm[index].High);
 
     for (index = 0; index < 16; index ++)
       if (pointers.Integer[index] != NULL)
-        Put(" i%d=%s", index, Slot((uint64_t)pointers.Integer[index]));
+        Put(" i%d=%s", index, NameSlot((uint64_t)pointers.Integer[index]));
 
     for (index = 0; index < 16; index ++)
       if (pointers.Floating[index] != NULL)
-        Put(" f%d=%s", index, Slot((uint64_t)pointers.Floating[index]));
+        Put(" f%d=%s", index, NameSlot((uint64_t)pointers.Floating[index]));
 
     Prepare(&context);
     data  = (void*)1;
     other = XRtlVirtualUnwind(2, image, address, function, &context, &data, &frame, NULL);
-    Put(" uh=%s", Where(other));
+    Put(" uh=%s", NameAddress(other));
 
     Prepare(&context);
     other = XRtlVirtualUnwind(0, image, address, function, &context, &data, &frame, NULL);
-    Put(" nh=%s\n", Where(other));
+    Put(" nh=%s\n", NameAddress(other));
   }
 
   fclose(file);
@@ -730,21 +732,21 @@ static void Sweep(const char* directory)
 static int TopLevelCalls = 0;
 static void* EscapeBuffer[5];
 
-static int32_t ABI ContinueFilter(struct ExceptionPointers* pointers)
+static int32_t ABI FilterToContinue(struct ExceptionPointers* pointers)
 {
   TopLevelCalls ++;
   PutRecord("toplevel", pointers->ExceptionRecord);
   return (pointers->ExceptionRecord->ExceptionCode == CODE_UNHANDLED) ? -1 : 0;
 }
 
-static int32_t ABI SearchFilter(struct ExceptionPointers* pointers)
+static int32_t ABI FilterToSearch(struct ExceptionPointers* pointers)
 {
   TopLevelCalls ++;
   PutRecord("toplevel", pointers->ExceptionRecord);
   return 0;
 }
 
-static int32_t ABI EscapeFilter(struct ExceptionPointers* pointers)
+static int32_t ABI FilterToEscape(struct ExceptionPointers* pointers)
 {
   TopLevelCalls ++;
   PutRecord("toplevel", pointers->ExceptionRecord);
@@ -930,6 +932,277 @@ static int LoadImages(const char* directory)
 
 #endif
 
+// C++ exceptions of WineCxx.cpp: MinGW.dll of g++ with libgcc and libstdc++, MSVC.dll of clang-cl with the static CRT
+// of MSVC (__CxxFrameHandler3). Here the imports of msvcrt.dll of MinGW.dll come from a provider of the functions it
+// calls, MSVC.dll imports KERNEL32.dll alone
+
+#ifdef ORACLE_WINDOWS
+
+static void* OpenCxxLibrary(const char* path)
+{
+  return (void*)LoadLibraryA(path);
+}
+
+static void* FindCxxSymbol(void* module, const char* name)
+{
+  return (void*)GetProcAddress((HMODULE)module, name);
+}
+
+#else
+
+typedef void (ABI *Initializer)();
+
+static pthread_mutex_t CrtLock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+static __thread int CrtError;
+
+static void* ABI AllocateMemory(size_t size)                                             { return malloc(size);                     }
+static void* ABI AllocateZeroedMemory(size_t count, size_t size)                               { return calloc(count, size);              }
+static void* ABI ReallocateMemory(void* pointer, size_t size)                            { return realloc(pointer, size);           }
+static void ABI ReleaseMemory(void* pointer)                                             { free(pointer);                           }
+static void* ABI CopyBytes(void* target, const void* source, size_t size)                { return memcpy(target, source, size);     }
+static void* ABI MoveBytes(void* target, const void* source, size_t size)                { return memmove(target, source, size);    }
+static void* ABI FillBytes(void* target, int value, size_t size)                         { return memset(target, value, size);      }
+static int ABI CompareBytes(const void* first, const void* second, size_t size)          { return memcmp(first, second, size);      }
+static void* ABI FindByte(const void* data, int value, size_t size)                      { return (void*)memchr(data, value, size); }
+static size_t ABI MeasureString(const char* text)                                        { return strlen(text);                     }
+static int ABI CompareStrings(const char* first, const char* second)                     { return strcmp(first, second);            }
+static int ABI CompareStringPrefixes(const char* first, const char* second, size_t size) { return strncmp(first, second, size);     }
+static char* ABI FindCharacter(const char* text, int value)                              { return (char*)strchr(text, value);       }
+static char* ABI GetVariable(const char* name)                                           { return NULL;                             }
+static int* ABI GetErrorNumber()                                                         { return &CrtError;                        }
+static void ABI AbortProcess()                                                           { abort();                                 }
+static void ABI LockRuntime(int number)                                                  { pthread_mutex_lock(&CrtLock);            }
+static void ABI UnlockRuntime(int number)                                                { pthread_mutex_unlock(&CrtLock);          }
+
+static void ABI ExitWithMessage(int code)
+{
+  fprintf(stderr, "_amsg_exit(%d)\n", code);
+  abort();
+}
+
+static void ABI CallInitializers(Initializer* first, Initializer* last)
+{
+  for ( ; first < last; first ++)
+    if (*first != NULL)
+      (*first)();
+}
+
+static const struct LibraryImport CrtImports[] =
+{
+  { "malloc",     (void*)AllocateMemory     },
+  { "calloc",     (void*)AllocateZeroedMemory     },
+  { "realloc",    (void*)ReallocateMemory    },
+  { "free",       (void*)ReleaseMemory       },
+  { "memcpy",     (void*)CopyBytes     },
+  { "memmove",    (void*)MoveBytes    },
+  { "memset",     (void*)FillBytes     },
+  { "memcmp",     (void*)CompareBytes     },
+  { "memchr",     (void*)FindByte     },
+  { "strlen",     (void*)MeasureString     },
+  { "strcmp",     (void*)CompareStrings     },
+  { "strncmp",    (void*)CompareStringPrefixes    },
+  { "strchr",     (void*)FindCharacter     },
+  { "getenv",     (void*)GetVariable     },
+  { "_errno",     (void*)GetErrorNumber      },
+  { "abort",      (void*)AbortProcess      },
+  { "_lock",      (void*)LockRuntime      },
+  { "_unlock",    (void*)UnlockRuntime      },
+  { "_amsg_exit", (void*)ExitWithMessage       },
+  { "_initterm",  (void*)CallInitializers },
+  { NULL,         NULL                 }
+};
+
+static struct LibraryProvider CrtProviders[] =
+{
+  { "msvcrt.dll", CrtImports, NULL },
+  { NULL,         NULL,       NULL }
+};
+
+static void* OpenCxxLibrary(const char* path)
+{
+  struct Module* image = LoadLibrary(path, CrtProviders);
+
+  if ((image != NULL) && (AttachLibrary(image) != 0))
+  {
+    FreeLibrary(image);
+    return NULL;
+  }
+
+  return image;
+}
+
+static void* FindCxxSymbol(void* module, const char* name)
+{
+  return GetProcAddress((struct Module*)module, name);
+}
+
+#endif
+
+static __thread int Notes[16];
+static __thread int NoteCount;
+
+static void ABI NoteValue(int value)
+{
+  if (NoteCount < 16)
+    Notes[NoteCount ++] = value;
+}
+
+static void PutNotes()
+{
+  int index;
+
+  Put(" trace");
+  for (index = 0; index < NoteCount; index ++)
+    Put(" %d", Notes[index]);
+  Put("\n");
+
+  NoteCount = 0;
+}
+
+typedef int (ABI *ValueFunction)(int value);
+
+static const char* CxxCalls[] = { "Catch", "SkipMismatch", "Rethrow", "Replace", "CatchInDestructor", "CatchOutOfRange", NULL };
+
+static void* CxxModule;
+static char CxxReference[1024];
+static int CxxRuns;
+static int CxxDifferences;
+
+// The results and destructors of all calls in one line, to compare runs in threads and on a stack of the loader
+
+static void DescribeCxxCalls(char* text, size_t size)
+{
+  const char** name;
+  size_t length = 0;
+  int index;
+
+  for (name = CxxCalls; (*name != NULL) && (length < size); name ++)
+  {
+    length += snprintf(text + length, size - length, "%d", ((ValueFunction)FindCxxSymbol(CxxModule, *name))(3));
+    for (index = 0; (index < NoteCount) && (length < size); index ++)
+      length += snprintf(text + length, size - length, " %d", Notes[index]);
+    if (length < size)
+      length += snprintf(text + length, size - length, ";");
+    NoteCount = 0;
+  }
+}
+
+static int CompareCxxRuns(int count)
+{
+  char text[1024];
+  int index;
+
+  for (index = 0; index < count; index ++)
+  {
+    DescribeCxxCalls(text, sizeof(text));
+    __atomic_fetch_add(&CxxRuns, 1, __ATOMIC_RELAXED);
+    if (strcmp(text, CxxReference) != 0)
+      __atomic_fetch_add(&CxxDifferences, 1, __ATOMIC_RELAXED);
+  }
+
+  return 0;
+}
+
+#ifdef ORACLE_WINDOWS
+
+static DWORD WINAPI CompareCxxRunsInThread(void* argument)
+{
+  CompareCxxRuns(100);
+  return 0;
+}
+
+static void CompareCxxRunsInThreads()
+{
+  HANDLE thread = CreateThread(NULL, 0, CompareCxxRunsInThread, NULL, 0, NULL);
+
+  CompareCxxRuns(100);
+  WaitForSingleObject(thread, INFINITE);
+  CloseHandle(thread);
+}
+
+#else
+
+static void* CompareCxxRunsInThread(void* argument)
+{
+  PrepareLibraryStack();
+  CompareCxxRuns(100);
+  return NULL;
+}
+
+static void CompareCxxRunsInThreads()
+{
+  pthread_t thread;
+
+  pthread_create(&thread, NULL, CompareCxxRunsInThread, NULL);
+  CompareCxxRuns(100);
+  pthread_join(thread, NULL);
+}
+
+static uintptr_t CompareCxxRunsOnLibraryStack(va_list arguments)
+{
+  return CompareCxxRuns(10);
+}
+
+#endif
+
+static int RunCxxScenarios(const char* directory, const char* file)
+{
+  static const char* escapes[] = { "EscapePlain", "Escape", NULL };
+
+  typedef int (ABI *ConstructedFunction)();
+  typedef void (ABI *SetTraceFunction)(void (ABI *function)(int value));
+
+  struct Caught caught;
+  const char** name;
+  char path[4096];
+  int64_t result;
+  void* module;
+
+  snprintf(path, sizeof(path), "%s" SLASH "%s", directory, file);
+  if ((module = OpenCxxLibrary(path)) == NULL)
+  {
+    Put("  cannot load %s\n", path);
+    return 1;
+  }
+
+  CxxModule = module;
+
+  Put("  constructed %d\n", ((ConstructedFunction)FindCxxSymbol(module, "GetConstructed"))());
+  ((SetTraceFunction)FindCxxSymbol(module, "SetTrace"))(NoteValue);
+
+  for (name = CxxCalls; *name != NULL; name ++)
+  {
+    Put("  %s %d", *name, ((ValueFunction)FindCxxSymbol(module, *name))(3));
+    PutNotes();
+  }
+
+  DescribeCxxCalls(CxxReference, sizeof(CxxReference));
+
+#ifndef ORACLE_WINDOWS
+  MakeLibraryCall(CompareCxxRunsOnLibraryStack);
+  Put("== library stack: %s\n", (CxxDifferences == 0) ? "the same" : "different");
+  CxxRuns        = 0;
+  CxxDifferences = 0;
+#endif
+
+  CompareCxxRunsInThreads();
+  Put("  threads: %d runs, %d different\n", CxxRuns, CxxDifferences);
+
+  Put("  CatchOutOfRange %d", ((ValueFunction)FindCxxSymbol(module, "CatchOutOfRange"))(1));
+  PutNotes();
+
+  for (name = escapes; *name != NULL; name ++)
+  {
+    result = RunUnderGuard(FindCxxSymbol(module, *name), 3, 0, 0, &caught);
+    Put("  %s under a guard result=%d", *name, (int)result);
+    if (caught.taken)
+      Put(" taken code=%x flags=%x params=%u", caught.code, caught.flags, caught.count);
+    PutNotes();
+  }
+
+  return 0;
+}
+
 EXPORT int Run(int argc, char** argv)
 {
   const char* mode = (argc > 2) ? argv[2] : "main";
@@ -998,14 +1271,14 @@ EXPORT int Run(int argc, char** argv)
     filter_code   = (CodeFunction)SYMBOL("FilterCode");
     filter_other  = SYMBOL("FilterOther");
     continue_code = (CodeFunction)SYMBOL("ContinueCode");
-    finally_order = (TraceFunction)SYMBOL("FinallyOrder");
+    finally_order = (TraceFunction)SYMBOL("TraceFinally");
 
     Put("  CatchCode %x\n", catch_code(0xe0000101));
     Put("  FilterCode %x\n", filter_code(0xe0000102));
     Put("  ContinueCode %x\n", continue_code(0xe0000103));
     memset(trace, 0, sizeof(trace));
     count = finally_order(0xe0000104, trace);
-    Put("  FinallyOrder %d:", count);
+    Put("  TraceFinally %d:", count);
     for (index = 0; (index < count) && (index < 8); index ++)
       Put(" %d", trace[index]);
     Put("\n");
@@ -1013,29 +1286,35 @@ EXPORT int Run(int argc, char** argv)
     return 0;
   }
 
+  if (strcmp(mode, "mingw") == 0)
+    return RunCxxScenarios(argv[1], "MinGW.dll");
+
+  if (strcmp(mode, "msvc") == 0)
+    return RunCxxScenarios(argv[1], "MSVC.dll");
+
   if (strcmp(mode, "search") == 0)
-    XSetUnhandledExceptionFilter(SearchFilter);
+    XSetUnhandledExceptionFilter(FilterToSearch);
 
   if (strcmp(mode, "continue") == 0)
-    XSetUnhandledExceptionFilter(ContinueFilter);
+    XSetUnhandledExceptionFilter(FilterToContinue);
 
   if (strcmp(mode, "escape") == 0)
   {
-    XSetUnhandledExceptionFilter(EscapeFilter);
+    XSetUnhandledExceptionFilter(FilterToEscape);
 
     if (__builtin_setjmp(EscapeBuffer) == 0)
-      Result(Guarded((int64_t)Middle, CODE_UNHANDLED, 0));
+      PutResult(Guarded((int64_t)Middle, CODE_UNHANDLED, 0));
 
     Put("  escaped once\n");
 
     if (__builtin_setjmp(EscapeBuffer) == 0)
-      Result(Guarded((int64_t)Middle, CODE_UNHANDLED, 0));
+      PutResult(Guarded((int64_t)Middle, CODE_UNHANDLED, 0));
 
     Put("  escaped twice, top level calls %d\n", TopLevelCalls);
     return 0;
   }
 
-  Result(Guarded((int64_t)Middle, CODE_UNHANDLED, 0));
+  PutResult(Guarded((int64_t)Middle, CODE_UNHANDLED, 0));
   Put("  top level calls %d\n", TopLevelCalls);
   return 0;
 }

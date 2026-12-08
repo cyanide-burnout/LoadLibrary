@@ -1,5 +1,5 @@
 // The guard of the host in TEST.dll for WineOracle.c: GuardCall(function, value1, value2, value3) calls
-// function(value1, value2, value3) inside __try/__except(GuardFilter(GetExceptionInformation())) of
+// function(value1, value2, value3) inside __try/__except(FilterGuardCall(GetExceptionInformation())) of
 // __C_specific_handler and returns 0 when the exception is taken
 
     .text
@@ -30,7 +30,7 @@ GuardExcept:
     .long 1
     .rva GuardTry
     .rva GuardTryEnd
-    .rva GuardFilter
+    .rva FilterGuardCall
     .rva GuardExcept
     .text
     .seh_endproc

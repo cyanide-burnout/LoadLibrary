@@ -50,6 +50,7 @@ static void LIBRARY_ABI SetLastError(uint32_t value)
 }
 
 #define ERROR_INVALID_HANDLE         6
+#define ERROR_INVALID_PARAMETER      87
 #define ERROR_INSUFFICIENT_BUFFER    122
 #define ERROR_MOD_NOT_FOUND          126
 #define ERROR_PROC_NOT_FOUND         127
@@ -478,20 +479,60 @@ static const void* LIBRARY_ABI GetModuleHandleA(const char* name)
   return FindModuleHandle(name);
 }
 
+// Names of modules are ASCII
+
+static void ConvertModuleName(const uint16_t* name, char* buffer, size_t size)
+{
+  size_t index;
+
+  for (index = 0; (name[index] != 0) && (index < (size - 1)); index ++)
+    buffer[index] = (name[index] < 0x80) ? (char)name[index] : '?';
+  buffer[index] = '\0';
+}
+
 static const void* LIBRARY_ABI GetModuleHandleW(const uint16_t* name)
 {
   char buffer[256];
-  size_t index;
 
   if (name == NULL)
     return FindModuleHandle(NULL);
 
-  // Names of modules are ASCII
-  for (index = 0; (name[index] != 0) && (index < sizeof(buffer) - 1); index ++)
-    buffer[index] = (name[index] < 0x80) ? (char)name[index] : '?';
-  buffer[index] = '\0';
-
+  ConvertModuleName(name, buffer, sizeof(buffer));
   return FindModuleHandle(buffer);
+}
+
+// A static CRT of MSVC looks so for functions of newer Windows, in api-ms-win-core-* and in kernel32 through
+// GetProcAddress(), and falls back to what it imports when a module or a function is not found. KERNEL32 is the
+// provider, other modules are not loaded here
+
+static const void* LIBRARY_ABI LoadLibraryExW(const uint16_t* name, void* file, uint32_t flags)
+{
+  char buffer[256];
+
+  if (name == NULL)
+  {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return NULL;
+  }
+
+  ConvertModuleName(name, buffer, sizeof(buffer));
+
+  if (IsKernel32(buffer))
+    return Kernel32Module;
+
+  SetLastError(ERROR_MOD_NOT_FOUND);
+  return NULL;
+}
+
+// FreeLibrary() of Windows, for the handles LoadLibraryExW() gives
+
+static int32_t LIBRARY_ABI FreeKernel32Library(const void* module)
+{
+  if (module == Kernel32Module)
+    return 1;
+
+  SetLastError(ERROR_INVALID_HANDLE);
+  return 0;
 }
 
 static void* LIBRARY_ABI WinGetProcAddress(const void* module, const char* name)
@@ -582,9 +623,18 @@ static void* LIBRARY_ABI GetCurrentProcess()
   return (void*)(intptr_t)-1;
 }
 
+static const uint16_t EmptyCommandLine[1] = { 0 };
+static const uint16_t* WideCommandLine   = EmptyCommandLine;
+
 static const char* LIBRARY_ABI GetCommandLineA()
 {
   return program_invocation_name;
+}
+
+static const uint16_t* LIBRARY_ABI GetCommandLineW()
+{
+  // Converted once from the ANSI page by the constructor
+  return WideCommandLine;
 }
 
 static void LIBRARY_ABI GetStartupInfoA(uint8_t* information)
@@ -592,6 +642,12 @@ static void LIBRARY_ABI GetStartupInfoA(uint8_t* information)
   // STARTUPINFOA of x64 is 104 bytes, cb first; no redirected handles
   memset(information, 0, 104);
   *(uint32_t*)information = 104;
+}
+
+static void LIBRARY_ABI GetStartupInfoW(uint8_t* information)
+{
+  // STARTUPINFOW has the layout of STARTUPINFOA, its strings are wide
+  GetStartupInfoA(information);
 }
 
 static const char EmptyEnvironment[2]      = { 0, 0 };
@@ -740,6 +796,26 @@ static int32_t LIBRARY_ABI WriteFile(void* handle, const void* data, uint32_t le
     *written = (result > 0) ? (uint32_t)result : 0;
 
   return result >= 0;
+}
+
+// Interlocked singly linked lists: SLIST_HEADER of x64 is 16 bytes, the depth and a sequence in the first quadword,
+// the first entry in the second (its low 4 bits are not stored). The startup of a static MSVC CRT keeps the names of
+// type_info in one, initialized at the attach and flushed at the detach. Nothing pushes here
+// (InterlockedPushEntrySList is not here), so the two quadwords need not change together
+
+static void LIBRARY_ABI InitializeSListHead(uint64_t* header)
+{
+  __atomic_store_n(&header[0], 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&header[1], 0, __ATOMIC_RELEASE);
+}
+
+static void* LIBRARY_ABI InterlockedFlushSList(uint64_t* header)
+{
+  uint64_t first;
+
+  first = __atomic_exchange_n(&header[1], 0, __ATOMIC_ACQ_REL);
+  __atomic_and_fetch(&header[0], ~(uint64_t)0xffff, __ATOMIC_RELAXED);
+  return (void*)(uintptr_t)(first & ~(uint64_t)0xf);
 }
 
 // Code pages: Windows-1252 as the ANSI page, 437 as the OEM page, UTF-8 (65001); characters above 0xff become
@@ -1115,13 +1191,17 @@ static const struct LibraryImport Kernel32Imports[] =
   LIBRARY_IMPORT(FlsFree),
   LIBRARY_IMPORT(GetModuleHandleA),
   LIBRARY_IMPORT(GetModuleHandleW),
+  LIBRARY_IMPORT(LoadLibraryExW),
+  { "FreeLibrary", (void*)FreeKernel32Library },
   { "GetProcAddress", (void*)WinGetProcAddress },
   LIBRARY_IMPORT(GetModuleFileNameA),
   LIBRARY_IMPORT(DisableThreadLibraryCalls),
   LIBRARY_IMPORT(IsDebuggerPresent),
   LIBRARY_IMPORT(GetCurrentProcess),
   LIBRARY_IMPORT(GetCommandLineA),
+  LIBRARY_IMPORT(GetCommandLineW),
   LIBRARY_IMPORT(GetStartupInfoA),
+  LIBRARY_IMPORT(GetStartupInfoW),
   LIBRARY_IMPORT(GetEnvironmentStrings),
   LIBRARY_IMPORT(GetEnvironmentStringsW),
   LIBRARY_IMPORT(FreeEnvironmentStringsA),
@@ -1133,6 +1213,8 @@ static const struct LibraryImport Kernel32Imports[] =
   LIBRARY_IMPORT(ExitProcess),
   LIBRARY_IMPORT(TerminateProcess),
   LIBRARY_IMPORT(GetSystemTimeAsFileTime),
+  LIBRARY_IMPORT(InitializeSListHead),
+  LIBRARY_IMPORT(InterlockedFlushSList),
   LIBRARY_IMPORT(GetStdHandle),
   LIBRARY_IMPORT(GetFileType),
   LIBRARY_IMPORT(SetHandleCount),
@@ -1154,10 +1236,22 @@ static const struct LibraryImport Kernel32Imports[] =
 
 LIBRARY_PROVIDER(Kernel32Provider, "KERNEL32.dll", Kernel32Imports)
 
-// The heap of the process in the PEB, as GetProcessHeap() returns it, and FLS callbacks at the exit of threads
+// The heap of the process in the PEB, as GetProcessHeap() returns it, FLS callbacks at the exit of threads and the
+// command line of GetCommandLineW()
 
 static void __attribute__((constructor)) InitializeKernel32()
 {
+  uint16_t* line;
+  int32_t count;
+
   *(void**)(GetLibraryPEB() + LIBRARY_PEB_PROCESS_HEAP) = PROCESS_HEAP;
   RegisterLibraryThreadExit(ReleaseThisThread);
+
+  count = MultiByteToWideChar(0, 0, (const uint8_t*)program_invocation_name, -1, NULL, 0);
+
+  if ((line = malloc(count * sizeof(uint16_t))) != NULL)
+  {
+    MultiByteToWideChar(0, 0, (const uint8_t*)program_invocation_name, -1, line, count);
+    WideCommandLine = line;
+  }
 }

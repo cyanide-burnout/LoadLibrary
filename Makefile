@@ -58,12 +58,19 @@ Tests/symbolbridge-names: Tests/SymbolBridgeTest.c $(OBJECTS) Loader/SymbolBridg
 	$(CC) $(CFLAGS) -rdynamic -DNAMES_ONLY $^ -ldl -lpthread -o $@
 
 # Exception.c against Wine (not part of check): WineOracle.c built for Linux and with mingw as TEST.dll, a DLL of
-# clang with __try/__except/__finally when clang is there, the protocols compared by WineOracle.py
+# clang with __try/__except/__finally when clang is there, the DLL of C++ exceptions by g++ of mingw when it is there
+# and by clang-cl with the static CRT of MSVC when XWIN names the output of xwin splat (the CRT and SDK of Microsoft),
+# the protocols compared by WineOracle.py
 
 MINGW       ?= x86_64-w64-mingw32-gcc
+MINGWXX     ?= x86_64-w64-mingw32-g++
 CLANG       ?= clang
+CLANGCL     ?= clang-cl
+XWIN        ?=
 WINE_ORACLE  = Tests/Wine
 WINE_SEH    := $(if $(shell command -v $(CLANG) 2>/dev/null),$(WINE_ORACLE)/SEH.dll)
+WINE_MINGW  := $(if $(shell command -v $(MINGWXX) 2>/dev/null),$(WINE_ORACLE)/MinGW.dll)
+WINE_MSVC   := $(if $(XWIN),$(WINE_ORACLE)/MSVC.dll)
 
 Tests/wine-oracle: Tests/WineOracle.c $(OBJECTS) Loader/Exception.o
 	$(CC) $(CFLAGS) $^ -lpthread -o $@
@@ -81,7 +88,18 @@ $(WINE_ORACLE)/SEH.dll: Tests/WineSEH.c
 	$(CLANG) --target=x86_64-w64-windows-gnu -fms-extensions -O2 -Wall -c $< -o $(WINE_ORACLE)/SEH.o
 	$(MINGW) -shared -nostdlib $(WINE_ORACLE)/SEH.o -Wl,-e,DllMain -lkernel32 -lntdll -o $@
 
-wine-oracle: Tests/wine-oracle $(WINE_ORACLE)/TEST.dll $(WINE_ORACLE)/runner.exe $(WINE_SEH)
+$(WINE_ORACLE)/MinGW.dll: Tests/WineCxx.cpp
+	@mkdir -p $(WINE_ORACLE)
+	$(MINGWXX) -O2 -Wall -shared -static-libgcc -static-libstdc++ $< -o $@
+
+$(WINE_ORACLE)/MSVC.dll: Tests/WineCxx.cpp
+	@mkdir -p $(WINE_ORACLE)
+	$(CLANGCL) --target=x86_64-pc-windows-msvc -fuse-ld=lld /nologo /O2 /W3 /MT /EHsc /LD \
+	  /imsvc $(XWIN)/crt/include /imsvc $(XWIN)/sdk/include/ucrt /imsvc $(XWIN)/sdk/include/um \
+	  /imsvc $(XWIN)/sdk/include/shared /Fo$(WINE_ORACLE)/MSVC.obj /Fe$@ $< \
+	  /link /libpath:$(XWIN)/crt/lib/x86_64 /libpath:$(XWIN)/sdk/lib/um/x86_64 /libpath:$(XWIN)/sdk/lib/ucrt/x86_64
+
+wine-oracle: Tests/wine-oracle $(WINE_ORACLE)/TEST.dll $(WINE_ORACLE)/runner.exe $(WINE_SEH) $(WINE_MINGW) $(WINE_MSVC)
 	python3 Tests/LoadLibraryTest.py $(WINE_ORACLE)
 	python3 Tests/WineOracle.py $(WINE_ORACLE) Tests/wine-oracle
 

@@ -23,6 +23,17 @@ static void* Find(const char* name)
   return entry->function;
 }
 
+// Names of modules for the wide functions, ASCII
+
+static void WidenName(const char* name, uint16_t* buffer)
+{
+  size_t index;
+
+  for (index = 0; name[index] != 0; index ++)
+    buffer[index] = (uint8_t)name[index];
+  buffer[index] = 0;
+}
+
 #define CHECK(condition)  do { if (!(condition)) { fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #condition); failures ++; } } while (0)
 
 static int failures = 0;
@@ -206,6 +217,58 @@ int main()
   pthread_join(worker, NULL);
   CHECK(FlsCount == 3);                                                // and nothing more at its exit
   pthread_barrier_destroy(&Barrier);
+
+  // What the startup of a static MSVC CRT asks for: LoadLibraryExW() finds KERNEL32 alone, GetProcAddress() on its
+  // handle gives the functions of the provider, other modules are not found and the CRT takes what it imports
+  const void* (LIBRARY_ABI *loader)(const uint16_t*, void*, uint32_t) = Find("LoadLibraryExW");
+  int32_t (LIBRARY_ABI *unloader)(const void*) = Find("FreeLibrary");
+  const void* (LIBRARY_ABI *finder)(const char*) = Find("GetModuleHandleA");
+  void* (LIBRARY_ABI *resolver)(const void*, const char*) = Find("GetProcAddress");
+  uint16_t name[64];
+
+  WidenName("kernel32", name);
+  const void* module = loader(name, NULL, 0x800);                     // LOAD_LIBRARY_SEARCH_SYSTEM32
+  CHECK((module != NULL) && (module == finder("KERNEL32.dll")));
+  CHECK(resolver(module, "FlsAlloc") == (void*)flsAllocate);
+  WidenName("api-ms-win-core-synch-l1-2-0", name);
+  setError(0);
+  CHECK((loader(name, NULL, 0x800) == NULL) && (getError() == 126));  // ERROR_MOD_NOT_FOUND
+  CHECK(unloader(module) == 1);
+  CHECK((unloader(&module) == 0) && (getError() == 6));               // ERROR_INVALID_HANDLE
+
+  // The command line in UTF-16 from the ANSI page, STARTUPINFOW without redirected handles
+  const char* (LIBRARY_ABI *narrowReader)() = Find("GetCommandLineA");
+  const uint16_t* (LIBRARY_ABI *wideReader)() = Find("GetCommandLineW");
+  void (LIBRARY_ABI *startupReader)(uint8_t*) = Find("GetStartupInfoW");
+  const uint8_t* narrow = (const uint8_t*)narrowReader();
+  const uint16_t* wide = wideReader();
+  uint8_t startup[104];
+  int same = 1;
+
+  for (int index = 0; same && ((narrow[index] != 0) || (wide[index] != 0)); index ++)
+    same = (wide[index] == narrow[index]);
+  CHECK(same && (wide[0] != 0));
+  memset(startup, 0xff, sizeof(startup));
+  startupReader(startup);
+  CHECK(*(uint32_t*)startup == 104);
+  zero = 1;
+  for (int index = 4; index < 104; index ++)
+    zero &= (startup[index] == 0);
+  CHECK(zero);
+
+  // SLIST_HEADER: the depth in the low 16 bits of the first quadword, the sequence above, the first entry in the second
+  void (LIBRARY_ABI *listInitializer)(uint64_t*) = Find("InitializeSListHead");
+  void* (LIBRARY_ABI *listFlusher)(uint64_t*) = Find("InterlockedFlushSList");
+  uint64_t header[2] __attribute__((aligned(16))) = { 0x1234567890abcdefULL, 0xfedcba0987654321ULL };
+  uint64_t entry[2] __attribute__((aligned(16))) = { 0, 0 };
+
+  listInitializer(header);
+  CHECK((header[0] == 0) && (header[1] == 0));
+  CHECK(listFlusher(header) == NULL);
+  header[0] = (7ULL << 16) | 1;
+  header[1] = (uintptr_t)entry;
+  CHECK(listFlusher(header) == entry);
+  CHECK((header[0] == (7ULL << 16)) && (header[1] == 0));
 
   printf("Kernel32: %s\n", failures ? "FAILED" : "ok");
   return failures ? EXIT_FAILURE : EXIT_SUCCESS;

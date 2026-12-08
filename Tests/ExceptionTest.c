@@ -737,7 +737,7 @@ int main(int argc, char** argv)
     return 2;
   }
 
-  for (index = 0; index < sizeof(Bindings) / sizeof(Bindings[0]); index ++)
+  for (index = 0; index < (sizeof(Bindings) / sizeof(Bindings[0])); index ++)
   {
     imports[index].name     = (const char*)Bindings[index][0];
     imports[index].function = Bindings[index][1];
