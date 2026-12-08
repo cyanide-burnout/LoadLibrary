@@ -152,7 +152,7 @@ static uint32_t LIBRARY_ABI OverflowSmallStack()
   return 0;
 }
 
-// Stacks for Windows code: where a function run by RunOnLibraryStack() is, what the TEB and Windows code see there,
+// Stacks for Windows code: where a function run by MakeLibraryCall() is, what the TEB and Windows code see there,
 // a nested call, the trace of libgcc back to the caller on the stack of the thread
 
 static void* (LIBRARY_ABI *GetLimitFunction)();
@@ -197,12 +197,12 @@ static uintptr_t ProbeStack(va_list arguments)
   probe->windows = GetLimitFunction();
   probe->big     = BigFunction();
   _Unwind_Backtrace(FindCaller, probe);
-  return value + RunOnLibraryStack(ProbeNested, probe);
+  return value + MakeLibraryCall(ProbeNested, probe);
 }
 
 static uintptr_t __attribute__((noinline)) CallProbe(struct StackProbe* probe)
 {
-  uintptr_t result = RunOnLibraryStack(ProbeStack, probe, 35);
+  uintptr_t result = MakeLibraryCall(ProbeStack, probe, 35);
   __asm__ volatile ("" ::: "memory");
   return result;
 }
@@ -215,7 +215,7 @@ static uintptr_t CallHugeOnStack(va_list arguments)
 static uint32_t LIBRARY_ABI OverflowLibraryStack()
 {
   PrepareLibraryStack();
-  RunOnLibraryStack(CallHugeOnStack);
+  MakeLibraryCall(CallHugeOnStack);
   return 0;
 }
 
@@ -236,7 +236,7 @@ static void* RunPlacedStack(void* argument)
 
   // Without a stack the function runs on the stack of the thread
 
-  RunOnLibraryStack(ProbeNested, probe);
+  MakeLibraryCall(ProbeNested, probe);
   CHECK((probe->nested < (uintptr_t)&local + 4096) && (probe->nested > (uintptr_t)&local - 65536));
 
   if (PrepareLibraryStack() < 0)
@@ -261,7 +261,7 @@ static uintptr_t __attribute__((noinline)) LeaveDeep()
 {
   volatile char pad[4096];
   pad[0] = 0;
-  return RunOnLibraryStack(LeaveByJump) + pad[0];
+  return MakeLibraryCall(LeaveByJump) + pad[0];
 }
 
 static uintptr_t LeaveByExit(va_list arguments)
@@ -283,7 +283,7 @@ static void* RunLeftStack(void* argument)
   StackLeft = 1;
 
   if (PrepareLibraryStack() == 0)
-    RunOnLibraryStack(LeaveByExit);
+    MakeLibraryCall(LeaveByExit);
 
   return NULL;
 }

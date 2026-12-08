@@ -11,7 +11,8 @@ The loader is two C files and a header (`LoadLibrary.c` and `Kernel32.c`),
 with no dependencies beyond glibc. Two optional files on top of it,
 `FrameBridge.c` and `SymbolBridge.c`, make DLL frames visible to backtraces,
 `dladdr` and gdb; they need nothing more (libgcc and libunwind are used when
-the process has them).
+the process has them). A third one, `Exception.c`, handles exceptions raised
+and caught inside DLLs.
 
 ## Why
 
@@ -38,7 +39,7 @@ unexpected call is never silent.
 - per-section protections, `PatchLibrary` for a byte pattern found exactly once;
 - a TEB and a PEB per thread on `gs:` (stack bounds, last error, TLS slots),
   so `__chkstk` and friends work as on Windows;
-- a stack per thread for Windows code (`RunOnLibraryStack`): the TEB describes
+- a stack per thread for Windows code (`MakeLibraryCall`): the TEB describes
   it during the call, its guard page stops an overflow, unwinders go from DLL
   frames back to the stack of the thread; windows for it chosen by the module
   (`SetLibraryStack`) and the /GS cookie of an image (`GetLibrarySecurityCookie`);
@@ -53,6 +54,13 @@ unexpected call is never silent.
   inside DLLs (`A.dll+0x1003 (Twice+0x3)`) that are safe in a fault handler;
 - messages to stderr, or through one process-wide function with the signature
   of `syslog(3)` set by `SetLibraryReport()`;
+- structured exceptions of Windows x64 inside DLLs with `Exception.c`, an
+  optional provider: `RaiseException`, `RtlUnwindEx`, `RtlVirtualUnwind` and
+  the rest over `.pdata`, `__try`/`__except`/`__finally`, the consolidated
+  unwinds C++ catch blocks are built on, nested and collided exceptions; a
+  guard of the host (`TryLibraryCall`) takes what the DLL does not, after its
+  frames are unwound; outside of guards such an exception goes to
+  `SetUnhandledExceptionFilter`, then is reported and aborts;
 - observers of loads and unloads, and two of them on top: `FrameBridge.c`
   translates the `.pdata` of DLLs into DWARF CFI for libgcc and libunwind, so
   backtraces of fault handlers pass through DLL frames, epilogues included;
@@ -62,10 +70,11 @@ unexpected call is never silent.
 
 ## Where the line is
 
-Everything past that is Windows itself, which is what Wine is for: SEH and
-C++ exceptions thrown inside the DLL, the dynamic CRT (`vcruntime140`,
-`msvcp140`, `ucrtbase`), files, consoles, the registry, real locales, 32-bit
-images and images that are not large address aware. A DLL that needs those
+Everything past that is Windows itself, which is what Wine is for: faults of
+the processor as exceptions (a `__try` around an access violation), the
+dynamic CRT (`vcruntime140`, `msvcp140`, `ucrtbase`), files, consoles, the
+registry, real locales, 32-bit images and images that are not large address
+aware. A DLL that needs those
 belongs in Wine; the tools below tell on which side a DLL is.
 
 ## Quick start
@@ -114,7 +123,7 @@ The full example is `Examples/Call.c`.
 - `Loader/FrameBridge.c` and `Loader/SymbolBridge.c` are optional: link their
   objects like `Kernel32.o`, and the usual `backtrace()`, `_Unwind_Backtrace`,
   libunwind and `dladdr` of a fault handler go through DLL frames and name
-  them.
+  them. `Loader/Exception.c` is linked the same way.
 - `Tools/LibraryCheck.py library.dll [export ...]` walks the call graph from
   the exports you need (with `objdump`) and lists the imports and TEB fields
   they reach, so error paths can be told from normal work.
@@ -122,7 +131,8 @@ The full example is `Examples/Call.c`.
 ## Documentation
 
 - [Documentation/Design.md](Documentation/Design.md): how it works, memory
-  layout, TEB, TLS, `AttachLibrary`, providers, assessing a new DLL.
+  layout, TEB, TLS, `AttachLibrary`, exceptions, providers, assessing a new
+  DLL.
 - [Documentation/TODO.md](Documentation/TODO.md): known gaps and how to close
   them.
 

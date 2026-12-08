@@ -5,7 +5,8 @@
 #
 # Without exports, all exports are checked. The script walks the call graph from the exports over direct calls
 # (objdump of binutils or LLVM disassembles), and lists what is reached:
-#   - imports through the IAT, each one implemented by Kernel32.c, resolved by another DLL or missing,
+#   - imports through the IAT, each one implemented by Kernel32.c or Exception.c (exceptions, an optional provider),
+#     resolved by another DLL or missing,
 #   - accesses to the TEB through gs: and to the PEB, against the fields PrepareLibraryThread() fills.
 # Indirect calls through registers and tables of pointers are not followed: the result is a lower bound.
 # loadlibrary-check tells whether the DLL loads at all; this script tells whether the needed path is covered.
@@ -26,8 +27,10 @@ TEB_FIELDS = {0x08: 'StackBase', 0x10: 'StackLimit', 0x30: 'Self', 0x40: 'Client
 TEB_TLS_SLOTS = (0x1480, 0x1480 + 64 * 8)
 
 DYNAMIC_CRT = ('vcruntime', 'msvcp', 'msvcr', 'ucrtbase', 'api-ms-win-crt-', 'concrt')
-EXCEPTIONS = ('RaiseException', 'RtlUnwind', 'RtlUnwindEx', 'RtlVirtualUnwind', 'RtlLookupFunctionEntry',
-              'RtlCaptureContext', '_CxxThrowException')
+# Functions of Exception.c, when the file is not next to the script
+EXCEPTIONS = ('RaiseException', 'RtlRaiseException', 'RtlUnwind', 'RtlUnwindEx', 'RtlCaptureContext',
+              'RtlRestoreContext', 'RtlVirtualUnwind', 'RtlLookupFunctionEntry', 'RtlPcToFileHeader',
+              '__C_specific_handler')
 
 
 def read_pe(path):
@@ -108,9 +111,9 @@ def read_pe(path):
     return base, exports, imports
 
 
-def implemented_functions():
-    # Functions of the KERNEL32.dll provider: LIBRARY_IMPORT(Name) and { "Name", ... } entries of Kernel32.c
-    candidates = [os.path.join(HERE, 'Kernel32.c'), os.path.join(HERE, '..', 'Loader', 'Kernel32.c')]
+def implemented_functions(file):
+    # Functions of a provider: LIBRARY_IMPORT(Name) and { "Name", ... } entries of Kernel32.c or Exception.c
+    candidates = [os.path.join(HERE, file), os.path.join(HERE, '..', 'Loader', file)]
     existing = [path for path in candidates if os.path.exists(path)]
     if not existing:
         return set()
@@ -139,7 +142,8 @@ def main():
     path = sys.argv[1]
     base, exports, imports = read_pe(path)
     wanted = sys.argv[2:] or sorted(name for name, target in exports.items() if isinstance(target, int))
-    provided = implemented_functions()
+    provided = implemented_functions('Kernel32.c')
+    handled = implemented_functions('Exception.c') or set(EXCEPTIONS)
     folder = os.path.dirname(os.path.abspath(path))
     dependencies = {}
 
@@ -219,7 +223,7 @@ def main():
                 if segment:
                     segments.setdefault((segment.group(1), int(segment.group(2), 0)), address)
 
-        missing, beyond = [], []
+        missing, beyond, optional = [], [], []
         print('\n%s: %d functions reached' % (name, len(seen)))
         for (module, function), caller in sorted(reached.items()):
             lower = module.lower()
@@ -228,9 +232,9 @@ def main():
                 beyond.append(function)
             elif lower in ('kernel32.dll', 'kernel32') and function in provided:
                 state = 'implemented in Kernel32.c'
-            elif function in EXCEPTIONS:
-                state = 'exceptions: beyond the line (Wine), unless only an error path reaches it'
-                missing.append(function)
+            elif lower in ('kernel32.dll', 'kernel32', 'ntdll.dll', 'ntdll') and function in handled:
+                state = 'implemented in Exception.c (an optional provider: link its object)'
+                optional.append(function)
             elif exported_by(module, function) is True:
                 state = 'exported by %s next to the DLL' % module
             elif exported_by(module, function) is False:
@@ -257,6 +261,8 @@ def main():
         elif missing:
             verdicts.append('%s: reaches %d missing (%s); check whether only error paths reach them (the functions above)'
                             % (name, len(missing), ', '.join(missing)))
+        elif optional:
+            verdicts.append('%s: covered with Exception.c linked (%s)' % (name, ', '.join(optional)))
         else:
             verdicts.append('%s: covered' % name)
 

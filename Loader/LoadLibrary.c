@@ -9,8 +9,8 @@
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
-#include <unistd.h>
 #include <fcntl.h>
+#include <unistd.h>
 #include <libgen.h>
 #include <limits.h>
 #include <signal.h>
@@ -18,13 +18,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
-#ifdef __linux__
 #include <asm/prctl.h>
-#endif
-
-#ifndef ARCH_SET_GS
-#define ARCH_SET_GS  0x1001
-#endif
 
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE  0x100000
@@ -258,7 +252,7 @@ static __thread uint32_t ThreadGeneration = 0;    // Generation the thread is sy
 static __thread uint64_t ThreadSerial = 0;        // Attachments up to this serial were notified in the thread
 static __thread uint64_t ThreadOwners[TLS_SLOT_COUNT];  // Serial of the module each TLS block was made for
 
-// Stacks for Windows code (RunOnLibraryStack), the settings are read under LibraryLock
+// Stacks for Windows code (MakeLibraryCall), the settings are read under LibraryLock
 
 #define STACK_ATTEMPT_COUNT               1024
 
@@ -269,7 +263,7 @@ static void* StackContext = NULL;
 
 static __thread uint8_t* LibraryStackBase = NULL;   // Top of the stack of the thread for Windows code
 static __thread uint8_t* LibraryStackLimit = NULL;  // Its lowest usable address, the guard page is below
-static __thread uint64_t LibraryStackCaller = 0;    // Frame of RunOnLibraryStack() whose call is on that stack, or 0
+static __thread uint64_t LibraryStackCaller = 0;    // Frame of MakeLibraryCall() whose call is on that stack, or 0
 static __thread uint64_t ThreadStackBase = 0;       // StackBase and StackLimit of the TEB for the stack of the thread
 static __thread uint64_t ThreadStackLimit = 0;      //
 
@@ -350,7 +344,7 @@ static void ReleaseTEB(void* argument)
   struct Module* image;
   void** blocks;
 
-  // Destructor of the thread: GS still points to the TEB, so DLL code can run. A call of RunOnLibraryStack() left by
+  // Destructor of the thread: GS still points to the TEB, so DLL code can run. A call of MakeLibraryCall() left by
   // pthread_exit() did not restore the TEB, DLL_THREAD_DETACH runs on the stack of the thread
 
   if (LibraryStackCaller != 0)
@@ -640,7 +634,7 @@ __asm__
 
 struct StackCall
 {
-  LibraryStackFunction function;
+  LibraryCallFunction function;
   va_list arguments;
   uintptr_t result;
 };
@@ -662,7 +656,7 @@ static void RestoreThreadStack()
   LibraryStackCaller = 0;
 }
 
-uintptr_t RunOnLibraryStack(LibraryStackFunction function, ...)
+uintptr_t MakeLibraryCall(LibraryCallFunction function, ...)
 {
   struct StackCall call;
   uint64_t frame;

@@ -192,7 +192,7 @@ void* GetProcAddress(struct Module* image, const char* name);
 
 int PrepareLibraryThread();
 
-// Stack of the calling thread for Windows code. RunOnLibraryStack() runs a function on it, the TEB describes it
+// Stack of the calling thread for Windows code. MakeLibraryCall() runs a function on it, the TEB describes it
 // during the call (StackBase, StackLimit), so __chkstk probes it and an overflow stops at its guard page; unwinders
 // (libgcc, libunwind, gdb) go from its frames back to the stack of the thread. Code that reads its frames before it
 // writes them sees there only its own earlier frames, whatever the thread did before the call.
@@ -220,9 +220,28 @@ int PrepareLibraryStack();
 // thread at or above its frame, or the thread exits: the TEB gets the stack of the thread back then. One left from
 // another stack (the alternate stack of signals, a context of swapcontext()) stays, later calls run directly
 
-typedef uintptr_t (*LibraryStackFunction)(va_list arguments);
+typedef uintptr_t (*LibraryCallFunction)(va_list arguments);
 
-uintptr_t RunOnLibraryStack(LibraryStackFunction function, ...);
+uintptr_t MakeLibraryCall(LibraryCallFunction function, ...);
+
+// Exceptions of Windows code that nothing in it handles, caught by the host. Implemented by Exception.c: the reference
+// is weak, NULL when it is not linked. TryLibraryCall() runs function as MakeLibraryCall() does and returns its
+// result, exception->code is 0 then. An exception raised under it that frames of DLLs do not handle ends at it, as at
+// __except: frames of DLLs are unwound (their __finally blocks and destructors run), exception gets its record and the
+// call returns 0. Frames of the host between the guard and the DLL are left as by longjmp(), and the TEB gets the stack
+// of the guard back. Pointers in information may point into frames that are gone (the object of a C++ exception).
+// An exception outside of guards goes to the filter of SetUnhandledExceptionFilter(), then aborts the process
+
+struct LibraryException
+{
+  uint32_t code;              // ExceptionCode, 0 when the function returned
+  uint32_t flags;             // ExceptionFlags: EXCEPTION_NONCONTINUABLE (1)
+  void* address;              // ExceptionAddress
+  uint32_t count;             // NumberParameters
+  uint64_t information[15];   // ExceptionInformation
+};
+
+uintptr_t TryLibraryCall(struct LibraryException* exception, LibraryCallFunction function, ...) __attribute__((weak));
 
 // Address of the /GS cookie of MSVC in the image: from its load configuration, or the default value next to its
 // complement in the image, where the CRT keeps them (images without a load configuration). NULL when there is none
@@ -252,6 +271,8 @@ struct Module* GetLibraryByName(const char* name);
 
 // For providers: blocks reached by Windows code without calling the system, NULL TEB when the thread is not prepared
 
+#define LIBRARY_TEB_STACK_BASE      0x0008
+#define LIBRARY_TEB_STACK_LIMIT     0x0010
 #define LIBRARY_TEB_LAST_ERROR      0x0068
 #define LIBRARY_TEB_TLS_SLOTS       0x1480
 #define LIBRARY_TEB_TLS_SLOT_COUNT  64

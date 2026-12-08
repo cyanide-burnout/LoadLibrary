@@ -7,8 +7,9 @@ now and for where the line with Wine is.
 
 ### Beyond the line (decided: Wine, see "Where the line is" in Design.md)
 
-Exceptions, the dynamic CRT, real locales, `KUSER_SHARED_DATA` and images that
-are not large address aware are what Wine is for. They stay here as a record
+Faults of the processor as exceptions, the dynamic CRT, real locales,
+`KUSER_SHARED_DATA` and images that are not large address aware are what Wine
+is for. They stay here as a record
 of what a DLL may need and what it would take, not as work to do.
 
 - **Not large address aware** images are refused. It would take `MAP_32BIT`
@@ -16,13 +17,41 @@ of what a DLL may need and what it would take, not as work to do.
   included.
 - **Locale and environment.** Code pages are Windows-1252, 437 and UTF-8,
   character types and case are Latin-1, `GetEnvironmentStrings` is empty.
-- **SEH and C++ exceptions** inside the DLL abort in `RtlUnwindEx` /
-  `RaiseException`. It would take an unwinder over `.pdata`/`.xdata`. This is
-  the largest item here, do it only for a DLL that really throws.
+- **Faults of the processor as exceptions.** `Exception.c` handles exceptions
+  raised by code; SIGSEGV, SIGFPE and SIGILL stay signals, so a `__try`
+  around an access violation or a division by zero does not catch it. It
+  would take a signal handler that builds a CONTEXT from the `ucontext` and
+  dispatches on the stack of the fault, with the reentrancy of everything a
+  handler and a filter may call.
 - **`KUSER_SHARED_DATA` at `0x7ffe0000`.** Not mapped. Some code reads time
   or CPU features from it. It would take a page mapped there with the time
   fields kept updated, only if a DLL reads it (grep the disassembly for
   `0x7ffe0`).
+
+### Exceptions (Exception.c)
+
+- **The C++ handlers of real CRTs.** Checked on generated DLLs only.
+  `__CxxFrameHandler3`/`4` of a static MSVC CRT and `_GCC_specific_handler` of
+  MinGW use what is there (consolidated unwinds, `RtlPcToFileHeader`,
+  `RtlLookupFunctionEntry`, `RtlVirtualUnwind`), but have not run on it. A
+  real DLL that throws is the test.
+- **Dynamic function tables and vectored handlers.** `RtlAddFunctionTable`,
+  `RtlInstallFunctionTableCallback` and `AddVectoredExceptionHandler` are not
+  there, only for a DLL that generates code or installs such handlers.
+- **`longjmp()` of the host out of a handler** leaves it in the list of
+  running handlers of the thread until an unwind restores a context above it.
+  A filter or a callback of the host should return, not jump: a guard
+  (`TryLibraryCall`) is the way to leave a DLL on an exception.
+- **Nested exceptions across stacks.** The walk accepts the stack the TEB
+  describes only, so an exception raised in a call of `MakeLibraryCall` made
+  by a handler of an exception on the stack of the thread, and not handled
+  inside that call, aborts as unhandled (a guard inside the handler takes
+  it). Going on as a nested one would take the bounds of the stack kept in
+  each running dispatch.
+- **A filter of the host for guards.** A guard takes every exception that
+  gets to it. A filter called in phase 1, while the frames are alive, would
+  let the host pass some exceptions on and read the object of a C++
+  exception; only if a module needs it.
 
 ### Diagnostics
 

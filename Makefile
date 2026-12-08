@@ -1,6 +1,7 @@
 # The loader is two files to compile into a project: Loader/LoadLibrary.c and Loader/Kernel32.c (or a provider of
 # its own). Kernel32.c registers itself in a constructor and nothing refers to it, so link its object directly:
-# from a static archive the linker would drop it
+# from a static archive the linker would drop it. Loader/Exception.c (structured exceptions of Windows x64) is an
+# optional provider, linked the same way
 
 CC     ?= cc
 CFLAGS ?= -O2 -g
@@ -9,8 +10,9 @@ override CFLAGS += -std=gnu99 -Wall -fPIC -ILoader
 
 OBJECTS = Loader/LoadLibrary.o Loader/Kernel32.o
 BRIDGES = Loader/FrameBridge.o Loader/SymbolBridge.o
+PLUGINS = Loader/Exception.o
 TOOLS   = Tools/loadlibrary-check Examples/call
-TESTS   = Tests/loadlibrary-test Tests/kernel32-test Tests/framebridge-test Tests/framebridge-baseline Tests/symbolbridge-test Tests/symbolbridge-names
+TESTS   = Tests/loadlibrary-test Tests/kernel32-test Tests/exception-test Tests/framebridge-test Tests/framebridge-baseline Tests/symbolbridge-test Tests/symbolbridge-names
 DLLS    = Tests/DLL
 
 # FrameBridge.o (unwinding) and SymbolBridge.o (names for dladdr) are optional, linked like Kernel32.o. FrameBridge
@@ -20,7 +22,7 @@ HASH      := \#
 LIBUNWIND := $(shell printf '$(HASH)include <libunwind-dynamic.h>\n' | $(CC) -E -x c - >/dev/null 2>&1 && echo yes)
 TESTS     += $(if $(LIBUNWIND),Tests/framebridge-libunwind)
 
-all: $(OBJECTS) $(BRIDGES) $(TOOLS)
+all: $(OBJECTS) $(BRIDGES) $(PLUGINS) $(TOOLS)
 
 Loader/%.o: Loader/%.c Loader/LoadLibrary.h
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -35,6 +37,9 @@ Tests/loadlibrary-test: Tests/LoadLibraryTest.c $(OBJECTS)
 	$(CC) $(CFLAGS) $^ -lpthread -o $@
 
 Tests/kernel32-test: Tests/Kernel32Test.c $(OBJECTS)
+	$(CC) $(CFLAGS) $^ -lpthread -o $@
+
+Tests/exception-test: Tests/ExceptionTest.c $(OBJECTS) Loader/Exception.o
 	$(CC) $(CFLAGS) $^ -lpthread -o $@
 
 Tests/framebridge-test: Tests/FrameBridgeTest.c $(OBJECTS) Loader/FrameBridge.o
@@ -58,6 +63,7 @@ check: all $(TESTS)
 	python3 Tests/LoadLibraryTest.py $(DLLS)
 	Tests/kernel32-test
 	Tests/loadlibrary-test $(DLLS)
+	Tests/exception-test $(DLLS)
 	test "$$(Examples/call $(DLLS)/B.dll Add 2 3)" = 5
 	Tools/loadlibrary-check $(DLLS)/A.dll
 	! Tools/loadlibrary-check --attach $(DLLS)/V.dll
@@ -69,7 +75,7 @@ check: all $(TESTS)
 	Tests/symbolbridge-names $(DLLS)
 
 clean:
-	rm -f $(OBJECTS) $(BRIDGES) $(TOOLS) $(TESTS) Tests/framebridge-libunwind
+	rm -f $(OBJECTS) $(BRIDGES) $(PLUGINS) $(TOOLS) $(TESTS) Tests/framebridge-libunwind
 	rm -f $(DLLS)/*.dll
 	-rmdir $(DLLS)
 

@@ -639,8 +639,9 @@ static void* LIBRARY_ABI SetUnhandledExceptionFilter(void* filter)
 
 static int32_t LIBRARY_ABI UnhandledExceptionFilter(void* information)
 {
-  // EXCEPTION_CONTINUE_SEARCH
-  return 0;
+  // The filter of SetUnhandledExceptionFilter() decides, without one EXCEPTION_CONTINUE_SEARCH
+  int32_t (LIBRARY_ABI *filter)(void* information) = ExceptionFilter;
+  return (filter != NULL) ? filter(information) : 0;
 }
 
 static void LIBRARY_ABI __attribute__((noreturn)) ExitProcess(uint32_t code)

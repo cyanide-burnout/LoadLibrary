@@ -3,7 +3,8 @@
 //   loadlibrary-check [--attach] <dll>
 //
 // The DLL is loaded by the real loader with the registered providers (Kernel32.c), so the verdict about loading is
-// what a module would get. Unresolved imports are grouped: beyond the line (Wine) or candidates for a provider.
+// what a module would get. Unresolved imports are grouped: beyond the line (Wine), exceptions (Exception.c, an optional
+// provider not linked here) or candidates for a provider.
 // --attach also runs DllMain (AttachLibrary) in a child process and tells how it ended; the exit status is 1 when
 // the DLL does not load or DllMain does not pass, 2 on wrong arguments, 0 otherwise.
 // Which unresolved imports the needed exports can actually reach is told by LibraryCheck.py
@@ -31,14 +32,14 @@ static const char* CategoryNames[CATEGORY_COUNT] =
 {
   "dynamic CRT (beyond the line: Wine)",
   "Windows subsystems (beyond the line: Wine)",
-  "exceptions and unwinding (beyond the line: Wine, unless only __report_gsfailure reaches them)",
+  "exceptions and unwinding (Loader/Exception.c provides them: link its object)",
   "files, consoles, registry (beyond the line: Wine, unless a few are worth a provider)",
   "missing in providers (can be added to Kernel32.c or a provider of its own)"
 };
 
 static const char* DynamicCRT[] = { "vcruntime", "msvcp", "msvcr", "ucrtbase", "api-ms-win-crt-", "concrt", NULL };
 static const char* Subsystems[] = { "user32", "gdi32", "advapi32", "ole32", "oleaut32", "shell32", "ws2_32", "winmm", "comdlg32", "comctl32", "shlwapi", "crypt32", "bcrypt", "ntdll", NULL };
-static const char* Exceptions[] = { "RaiseException", "RtlUnwind", "RtlUnwindEx", "RtlVirtualUnwind", "RtlLookupFunctionEntry", "RtlCaptureContext", "RtlRestoreContext", "_CxxThrowException", "__CxxFrameHandler", "__C_specific_handler", NULL };
+static const char* Exceptions[] = { "RaiseException", "RtlRaiseException", "RtlUnwind", "RtlUnwindEx", "RtlVirtualUnwind", "RtlLookupFunctionEntry", "RtlCaptureContext", "RtlRestoreContext", "RtlPcToFileHeader", "__C_specific_handler", NULL };
 static const char* Files[] = { "CreateFile", "ReadFile", "WriteConsole", "GetConsole", "SetConsole", "SetFilePointer", "FlushFileBuffers", "CloseHandle", "FindFirstFile", "FindNextFile", "FindClose", "DeleteFile", "GetFileAttributes", "SetStdHandle", "Reg", "GetFileSize", "CreateDirectory", NULL };
 
 struct Entry
@@ -102,12 +103,13 @@ static void CollectImport(const char* module, const char* name, void* context)
   else
     snprintf(entry->name, sizeof(entry->name), "%s", name);
 
+  // Exceptions of KERNEL32.dll and ntdll.dll before subsystems: Exception.c provides both
   if (StartsWith(entry->module, DynamicCRT))
     entry->category = CATEGORY_DYNAMIC_CRT;
-  else if (StartsWith(entry->module, Subsystems))
-    entry->category = CATEGORY_SUBSYSTEM;
   else if (StartsWith(entry->name, Exceptions))
     entry->category = CATEGORY_EXCEPTIONS;
+  else if (StartsWith(entry->module, Subsystems))
+    entry->category = CATEGORY_SUBSYSTEM;
   else if (StartsWith(entry->name, Files))
     entry->category = CATEGORY_FILES;
   else

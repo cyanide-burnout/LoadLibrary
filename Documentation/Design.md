@@ -8,12 +8,14 @@ Files:
 
 | File | What |
 |---|---|
-| `Loader/LoadLibrary.h` | API: `LoadLibrary`, `GetProcAddress` (also by `LIBRARY_ORDINAL`), `FreeLibrary`, `PatchLibrary`, `PrepareLibraryThread`, `PrepareLibraryStack`, `RunOnLibraryStack`, `SetLibraryStack`, `GetLibrarySecurityCookie`, `AttachLibrary`, `GetLibraryLastError`, `GetLibraryUnresolvedImports`, `GetLibraryAddressName`, `SetLibraryReport`, providers (`LIBRARY_PROVIDER`, `LIBRARY_IMPORT`, `RegisterLibraryProvider`, `FindLibraryImport`), observers (`LIBRARY_OBSERVER`, `RegisterLibraryObserver`) |
+| `Loader/LoadLibrary.h` | API: `LoadLibrary`, `GetProcAddress` (also by `LIBRARY_ORDINAL`), `FreeLibrary`, `PatchLibrary`, `PrepareLibraryThread`, `PrepareLibraryStack`, `MakeLibraryCall`, `SetLibraryStack`, `GetLibrarySecurityCookie`, `TryLibraryCall`, `AttachLibrary`, `GetLibraryLastError`, `GetLibraryUnresolvedImports`, `GetLibraryAddressName`, `SetLibraryReport`, providers (`LIBRARY_PROVIDER`, `LIBRARY_IMPORT`, `RegisterLibraryProvider`, `FindLibraryImport`), observers (`LIBRARY_OBSERVER`, `RegisterLibraryObserver`) |
 | `Loader/LoadLibrary.c` | Loader: mapping, relocations, imports, exports, protections, TEB, TLS, registries of providers and modules |
 | `Loader/Kernel32.c` | KERNEL32.dll functions on top of Linux, the provider registers itself (no header: nothing refers to it) |
 | `Loader/FrameBridge.c` | Optional observer: unwind information of DLLs (`.pdata`) translated into DWARF CFI for libgcc and libunwind, so traces pass through DLL frames |
 | `Loader/SymbolBridge.c` | Optional observer: each image inside an ELF object of ld.so, so `dladdr`, `dlsym` and `dl_iterate_phdr` know it |
+| `Loader/Exception.c` | Optional provider: structured exceptions of Windows x64 raised and handled inside DLLs (`RaiseException`, `RtlUnwindEx`, `RtlVirtualUnwind`, `__C_specific_handler`...), and guards of the host (`TryLibraryCall`) for what DLLs do not handle |
 | `Tests/Kernel32Test.c` | Calls the provider's functions through ms_abi pointers |
+| `Tests/ExceptionTest.c` | Exceptions raised and handled inside a generated DLL: filters, termination handlers, consolidation, nested and collided ones, guards of the host, `RtlVirtualUnwind` |
 | `Tests/FrameBridgeTest.c` | Traces from a callback and from a signal handler through DLL frames, with libgcc, libunwind and a baseline without the bridge |
 | `Tests/SymbolBridgeTest.c` | `dladdr`, `dlsym`, `dl_iterate_phdr` on wrapped images, a trace named by `dladdr` alone |
 | `Tests/LoadLibraryTest.py`, `Tests/LoadLibraryTest.c` | Generator of small test DLLs (no Windows toolchain needed) and the test of the loader on them |
@@ -47,8 +49,10 @@ statically linked CRT, their relocations, imports, dependencies, static TLS,
 `DllMain` and the startup of the CRT. Everything past that is Windows itself,
 which is what Wine exists for:
 
-- exceptions: SEH, `__try`/`__except`, C++ `throw` (an unwinder over `.pdata`,
-  `RaiseException`, translation of Linux signals into Windows exceptions);
+- faults of the processor as Windows exceptions: a `__try` around an access
+  violation or a division by zero needs Linux signals translated into
+  exceptions (exceptions raised by code, SEH and C++ `throw` included, are
+  handled by the optional `Exception.c`, see Exceptions below);
 - the dynamic CRT: `vcruntime140.dll`, `msvcp140.dll` and `ucrtbase.dll`, which
   import hundreds of functions of NTDLL and KERNEL32;
 - files, consoles, the registry, real locales, `KUSER_SHARED_DATA`, 32-bit
@@ -63,8 +67,9 @@ To see on which side a DLL is, run the tools of Assessing a new DLL below:
 
 - imports of `vcruntime*`, `msvcp*`, `ucrtbase` or `api-ms-win-crt-*`: the
   dynamic CRT, Wine;
-- `RaiseException`, `RtlUnwindEx` or `_CxxThrowException` reachable from the
+- `RaiseException`, `RtlUnwindEx` or `__C_specific_handler` reachable from the
   exports in normal work (not only from `__report_gsfailure`): exceptions,
+  link `Exception.c`; a `__try` that has to catch a fault of the processor:
   Wine;
 - file, registry or console functions reachable from the exports: Wine, unless
   a few of them are worth a provider;
@@ -216,7 +221,7 @@ call it in each of its entry points.
 
 ### Stacks for Windows code
 
-`RunOnLibraryStack(function, ...)` calls `function(va_list)` of System V on a
+`MakeLibraryCall(function, ...)` calls `function(va_list)` of System V on a
 stack of the loader for the calling thread, and the function calls the DLL
 through pointers declared with `LIBRARY_ABI`, so the compiler still handles
 the ABI. `PrepareLibraryStack()` prepares the thread and maps its stack once
@@ -302,7 +307,8 @@ crypto cores, where the caller allocates the context and the export works on it.
 | `gs:` access in a thread without `PrepareLibraryThread()` | SIGSEGV on an address < 0x2000 | Call it in that thread |
 | Fields of the TEB or PEB beyond the ones above | Wrong values (zero) | Fill them in `PrepareLibraryThread` |
 | Locale beyond Latin-1, the environment of the process | Characters above 0xff have no type, `GetEnvironmentStrings` is empty | Extend `Kernel32.c` |
-| SEH or C++ exceptions thrown inside the DLL | abort in `RtlUnwindEx` / `RaiseException` | An unwinder over `.pdata`, which is a big job |
+| SEH or C++ exceptions thrown inside the DLL | abort in `RtlUnwindEx` / `RaiseException` | Link `Exception.c` (see Exceptions) |
+| `__try` around a fault of the processor (access violation, division by zero) | The signal (SIGSEGV, SIGFPE) kills the process | Wine |
 | 32-bit DLL | Refused at load | Not possible in a 64-bit process |
 
 Backtraces of crashes stop at DLL frames: the DLL has `.pdata` but no DWARF.
@@ -437,6 +443,118 @@ unwinds to the host; with them all samples do (thousands for each unwinder,
 FrameBridge alone or with the CFI inside the objects of SymbolBridge), and
 97 % of the DLL frames get a name (the rest are leaves).
 
+## Exceptions: Exception.c
+
+`Exception.c` is an optional provider of `KERNEL32.dll` and `ntdll.dll`,
+linked like `Kernel32.o`: structured exceptions of Windows x64 (SEH) raised
+and handled inside DLLs. It gives `RaiseException`, `RtlRaiseException`,
+`RtlUnwindEx`, `RtlUnwind`, `RtlCaptureContext`, `RtlRestoreContext`,
+`RtlVirtualUnwind`, `RtlLookupFunctionEntry`, `RtlPcToFileHeader` and
+`__C_specific_handler`. The language handlers are those of the DLL:
+`__C_specific_handler` serves `__try`, `__except` and `__finally` of C, and
+`__CxxFrameHandler3`/`4` of a static MSVC CRT build C++ `throw` and `catch`
+on the functions above, as `_GCC_specific_handler` of MinGW does.
+
+How it works, as in Windows:
+
+- `RaiseException`, `RtlRaiseException` and `RtlUnwindEx` are entries in
+  assembly that capture the CONTEXT of their caller, as it is after the
+  return, and give it to the dispatcher;
+- phase 1 walks the frames from the raise up, as `RtlDispatchException`. A
+  frame of a PE image is unwound by its `.pdata` and `UNWIND_INFO` with the
+  rules of `RtlVirtualUnwind`: epilogues are recognized by code, chained
+  information is followed, a gap without `.pdata` is a leaf. Its language
+  handler is called when the address is past the prolog and not in an
+  epilogue. `ExceptionContinueExecution` restores the context (for a
+  noncontinuable exception it raises `STATUS_NONCONTINUABLE_EXCEPTION`), any
+  disposition but the four of Windows raises `STATUS_INVALID_DISPOSITION`;
+- phase 2, `RtlUnwindEx`, calls the handlers of the frames from its caller up
+  to the target frame with `EXCEPTION_UNWINDING` (`EXCEPTION_TARGET_UNWIND`
+  on the target), then the target continues at the given address with the
+  value in RAX;
+- `STATUS_UNWIND_CONSOLIDATE` (a catch block of C++): the callback in the
+  record runs below the frames of the unwind and returns the address to
+  continue at, so a rethrow from the catch block searches from it to the
+  frame of its function, not through the frames already unwound;
+  `STATUS_LONGJUMP` (`longjmp()` of MSVC) takes the registers from the jump
+  buffer.
+
+Frames of the host:
+
+- the walk ends at the first frame of the host. A guard of the host takes the
+  exception there (below). Without one, an exception that gets there
+  unhandled goes to `UnhandledExceptionFilter` of the registered
+  `KERNEL32.dll` (in `Kernel32.c` the filter of `SetUnhandledExceptionFilter`
+  decides), then it is reported, `PE image: exception 0xe0000004 at
+  Y.dll+0x113a (ThrowerCall+0x6) is not handled, aborting`, and aborts. An
+  unwind that would cross a frame of the host aborts too, unless it goes to a
+  guard. The host knows nothing of SEH otherwise: a DLL cannot catch what the
+  host raises;
+- handlers are called through a stub whose return address tells the walk
+  which dispatch or unwind called the handler, as the frames of
+  `RtlpExecuteHandlerForException` and `RtlpExecuteHandlerForUnwind` do in
+  Windows. An exception raised inside a handler is nested
+  (`EXCEPTION_NESTED_CALL`, the search goes on from where the first one was
+  raised), an unwind that reaches a handler of another unwind collides with
+  it (`EXCEPTION_COLLIDED_UNWIND`, it goes on from the frame whose handler was
+  running);
+- a handler of the host (`__C_specific_handler` here, or a callback given to
+  the DLL) calls filters, termination handlers and `RtlUnwindEx` from frames
+  of the host. Running handlers are a list per thread, and from a frame of the
+  host the walk goes on at the innermost handler running above it;
+- every stack pointer of the walk has to lie in the stack the TEB describes
+  (`StackLimit`, `StackBase`): the one of the thread, or the one of
+  `MakeLibraryCall` during a call. Out of it the exception is unhandled with
+  `EXCEPTION_STACK_INVALID`, and an unwind aborts.
+
+A guard of the host, `TryLibraryCall(&exception, function, ...)`, is the
+`__except` of the host. It runs `function` as `MakeLibraryCall` does (one
+function of `va_list` fits both) and returns its result, with
+`exception.code` 0. An exception raised under it that frames of DLLs do not
+handle stops at the first frame of the host below the guard, as at a frame
+whose filter returns `EXCEPTION_EXECUTE_HANDLER`:
+
+- `exception` gets the record before the unwind: the code, the
+  noncontinuable flag, the address, the parameters;
+- phase 2 unwinds the frames of DLLs up to the guard, their `__finally`
+  blocks and C++ destructors run; an exception raised by one of them that
+  gets to the guard collides with the unwind and replaces the record;
+- the guard lands where it was entered, as `longjmp()`: frames of the host
+  between it and the DLL are gone without cleanup, so the function given to
+  it should only call the DLL. The TEB gets the stack of the guard back (a
+  call of `MakeLibraryCall` left by the unwind is over with the next one),
+  MXCSR and the x87 control word are those of the entry, and `TryLibraryCall`
+  returns 0.
+
+A guard takes every exception that gets to it, there is no filter of the
+host. Guards are a list per thread next to running handlers, and the walk
+takes the innermost of both above a frame of the host: a guard inside a filter
+of a DLL takes what its call raises, guards nest. Pointers among the
+parameters (the object of a C++ exception, `0xe06d7363`) point into frames
+that are gone by the return. `TryLibraryCall` is a weak reference in
+`LoadLibrary.h`, NULL when `Exception.c` is not linked.
+
+Limits:
+
+- faults of the processor (SIGSEGV, SIGFPE, SIGILL) are not exceptions, they
+  stay signals: a `__try` around an access violation or a division by zero
+  does not catch it. Translating them is Wine's work;
+- no dynamic function tables (`RtlAddFunctionTable`): code generated at run
+  time has no `.pdata`. No vectored handlers (`AddVectoredExceptionHandler`);
+- a handler or filter left by a `longjmp()` of the host stays in the list of
+  running handlers until an unwind restores a context above it (the filter of
+  `SetUnhandledExceptionFilter` until an exception is raised above it). A
+  guard is the way to leave a DLL on an exception;
+- the walk stays on the stack the TEB describes. A handler of the host that
+  calls the DLL through `MakeLibraryCall` while it handles an exception
+  raised on the stack of the thread gets an exception of that call, which
+  the frames of the call do not handle, reported as unhandled with
+  `EXCEPTION_STACK_INVALID` (in Windows it would go on as a nested one),
+  unless it calls through a guard;
+- checked on generated DLLs (see Verification). The C++ handlers of MSVC
+  (`__CxxFrameHandler3`, `__CxxFrameHandler4`) and of MinGW have not run on
+  it yet.
+
 ## Assessing a new DLL
 
 Two tools in `Tools/` answer whether a DLL fits, and why not. `make` builds them.
@@ -449,8 +567,9 @@ module gets:
   x86-64, not large address aware, broken image, ImageBase taken...);
 - `DllMain`, static TLS, dependencies;
 - unresolved imports grouped: dynamic CRT and Windows subsystems (beyond the
-  line, Wine), exceptions, files and consoles (beyond the line unless only
-  error paths need them), and the rest (candidates for a provider);
+  line, Wine), exceptions (`Exception.c`, which the tool does not link), files
+  and consoles (beyond the line unless only error paths need them), and the
+  rest (candidates for a provider);
 - with `--attach`, `DllMain` runs in a child process (`AttachLibrary`): it
   passes, returns FALSE, or aborts on an unresolved import named in the
   output. The exit status is 1 when the DLL does not load or `DllMain`
@@ -460,8 +579,9 @@ module gets:
 need actually reach. It parses the PE, disassembles it with `objdump` (binutils
 or LLVM) and walks the call graph from the exports over direct calls:
 
-- imports reached through the IAT: implemented by `Kernel32.c`, exported by a
-  DLL next to this one, beyond the line, or missing;
+- imports reached through the IAT: implemented by `Kernel32.c` or
+  `Exception.c`, exported by a DLL next to this one, beyond the line, or
+  missing;
 - accesses to the TEB through `gs:` at fixed offsets: filled by
   `PrepareLibraryThread` or not;
 - for each reached import, the function that calls it, so an error path
@@ -668,6 +788,46 @@ The loader itself is tested on generated DLLs (`LoadLibraryTest.py`):
   back on free and after a load that failed, images with stripped relocations
   are not offered;
 - non-PE and missing files.
+
+`ExceptionTest.c` runs `Y.dll` of the generator, with `.pdata`, unwind codes
+(pushes, saves of RDI and XMM6 by `MOV`, epilogues), scope tables of
+`__C_specific_handler` and a language handler of its own, called back in the
+test:
+
+- an exception caught by `__except` of an outer function, the `__finally` of
+  the middle one run in the unwind, the nonvolatile registers of the catching
+  frame (RBX, RSI, RDI, R12, XMM6) restored through the frames between;
+- continued by a filter (`EXCEPTION_CONTINUE_EXECUTION`) with the registers
+  of the raise; noncontinuable and continued, which raises
+  `STATUS_NONCONTINUABLE_EXCEPTION` with it as the inner record; caught by a
+  filter of the middle function;
+- a consolidated unwind, as `__CxxFrameHandler` does for a catch block, and a
+  rethrow from the catch block;
+- a nested exception raised by a language handler (`EXCEPTION_NESTED_CALL`
+  up to its frame) and a collided unwind (a `__finally` that raises during an
+  unwind, caught further up, the `__finally` run once);
+- `RtlVirtualUnwind` on a stack made up for a body, an epilogue from its
+  start and from the middle of its pops, a prolog, with the handler and its
+  data or none; `RtlLookupFunctionEntry` for a function, a leaf and the host;
+- guards of the host: an exception nothing in the DLL handles, the
+  `__finally` run and the TEB given back; one handled inside, with the result
+  of the function; a rethrow from a catch block, a nested one, a collided
+  one; a guard inside a filter of the DLL, nearer than the dispatch that
+  called the filter; an exception the host raises, with its flags and
+  parameters;
+- `RtlCaptureContext` and `RtlRestoreContext`, plain and with
+  `STATUS_LONGJUMP`;
+- an exception nothing handles aborts, also when the filter of
+  `SetUnhandledExceptionFilter` continues the search, and goes on when it
+  continues execution; a filter left by `longjmp()` gets the next one (in
+  child processes).
+
+All of it on the stack of the thread, on a stack of the loader, and in two
+threads at once (thousands of checks). The test fails when the nested flag,
+the restore of XMM registers, the pruning of the running handlers, the order
+of guards and handlers, the TEB given back, the unwind to a guard or the end
+of a filter left by `longjmp()` is taken out of `Exception.c`, and hangs
+without the collision.
 
 `FrameBridgeTest.c` traces from a callback called by a DLL and from a signal
 handler (`ud2` in a leaf without `.pdata`) through a frame with a frame
