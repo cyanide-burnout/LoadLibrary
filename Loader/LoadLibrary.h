@@ -78,8 +78,8 @@ void UnregisterLibraryProvider(struct LibraryProvider* provider);
 
 #define LIBRARY_PROVIDER(identifier, module, imports)                                                              \
   static struct LibraryProvider identifier = { module, imports, NULL };                                            \
-  static void __attribute__((constructor)) Register##identifier()  { RegisterLibraryProvider(&identifier);   }     \
-  static void __attribute__((destructor)) Unregister##identifier() { UnregisterLibraryProvider(&identifier); }
+  static void __attribute__((constructor)) Register##identifier()   { RegisterLibraryProvider(&identifier);   }    \
+  static void __attribute__((destructor))  Unregister##identifier() { UnregisterLibraryProvider(&identifier); }
 
 // Lookup in registered providers (step 2), NULL when not found
 
