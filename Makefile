@@ -117,6 +117,13 @@ check: all $(TESTS)
 	Tools/loadlibrary-check $(DLLS)/A.dll
 	! Tools/loadlibrary-check --attach $(DLLS)/V.dll
 	python3 Tools/LibraryCheck.py $(DLLS)/A.dll Twice Missing
+	Tools/loadlibrary-check $(DLLS)/C.dll | grep -q '^  Kernel32.c  *not needed'
+	Tools/loadlibrary-check $(DLLS)/A.dll | grep -q '^  Kernel32.c  *needed: 2 imports'
+	Tools/loadlibrary-check $(DLLS)/U.dll | grep -q '^  PrepareLibraryThread()  *needed: static TLS, reads of the TEB through gs: (ThreadLocalStoragePointer)'
+	Tools/loadlibrary-check $(DLLS)/Y.dll | grep -q '^  Exception.c  *needed: KERNEL32.dll!RaiseException raises'
+	Tools/loadlibrary-check $(DLLS)/Y.dll | grep -q '__except of 2 functions only with it'
+	python3 Tools/LibraryCheck.py $(DLLS)/Y.dll Guarded Nested | grep -q '^  Guarded: nothing beyond LoadLibrary.c; if faults have to reach __except in Guarded: Exception.c'
+	python3 Tools/LibraryCheck.py $(DLLS)/Y.dll Guarded Nested | grep -q '^  Nested: Exception.c (raises: RaiseException)$$'
 	Tests/framebridge-baseline $(DLLS)
 	Tests/framebridge-test $(DLLS)
 	$(if $(LIBUNWIND),Tests/framebridge-libunwind $(DLLS))

@@ -9,7 +9,11 @@
 #     resolved by another DLL or missing,
 #   - accesses to the TEB through gs: and to the PEB, against the fields PrepareLibraryThread() fills.
 # Indirect calls through registers and tables of pointers are not followed: the result is a lower bound.
-# loadlibrary-check tells whether the DLL loads at all; this script tells whether the needed path is covered.
+# loadlibrary-check tells whether the DLL loads at all; this script tells whether the needed path is covered, and which
+# parts of the loader the exports need: Kernel32.c for the imports it implements, PrepareLibraryThread() for reads of
+# the TEB, Exception.c for a raise; RegisterLibrarySignalHandler() and Exception.c if faults have to reach __except of
+# a function reached (a static CRT has some of its own). AttachLibrary(), the stack and the bridges are told by
+# loadlibrary-check for the whole image.
 
 import os
 import re
@@ -31,6 +35,8 @@ DYNAMIC_CRT = ('vcruntime', 'msvcp', 'msvcr', 'ucrtbase', 'api-ms-win-crt-', 'co
 EXCEPTIONS = ('RaiseException', 'RtlRaiseException', 'RtlUnwind', 'RtlUnwindEx', 'RtlCaptureContext',
               'RtlRestoreContext', 'RtlVirtualUnwind', 'RtlLookupFunctionEntry', 'RtlPcToFileHeader',
               '__C_specific_handler')
+# Functions of Exception.c that raise an exception, the others only walk or unwind frames
+RAISERS = ('RaiseException', 'RtlRaiseException')
 
 
 def read_pe(path):
@@ -111,6 +117,52 @@ def read_pe(path):
     return base, exports, imports
 
 
+def read_scopes(path):
+    # Starts (VA) of functions whose scope table of __C_specific_handler has __except. Images of MSVC do not name the
+    # handler, the table is told by its shape (see CheckScopeTable in LibraryCheck.c): Count, then records of
+    # BeginAddress, EndAddress, HandlerAddress (a filter, 1, or a __finally block) and JumpTarget (0 for __finally)
+    data = open(path, 'rb').read()
+    offset = struct.unpack_from('<I', data, 0x3c)[0]
+    count, optional_size = struct.unpack_from('<H', data, offset + 6)[0], struct.unpack_from('<H', data, offset + 20)[0]
+    optional = offset + 24
+    base = struct.unpack_from('<Q', data, optional + 24)[0]
+    address, size = struct.unpack_from('<II', data, optional + 112 + 8 * 3)
+    sections = []
+    for index in range(count):
+        entry = optional + optional_size + 40 * index
+        virtual_size, virtual_address, raw_size, raw = struct.unpack_from('<IIII', data, entry + 8)
+        characteristics = struct.unpack_from('<I', data, entry + 36)[0]
+        sections.append((virtual_address, virtual_size, raw, raw_size, characteristics))
+
+    def read32(rva):
+        for start, length, raw, raw_size, characteristics in sections:
+            if (start <= rva < (start + length)) and ((rva - start + 4) <= raw_size):
+                return struct.unpack_from('<I', data, raw + rva - start)[0]
+        return None
+
+    def code(rva):
+        return any((start <= rva < (start + length)) and ((characteristics & 0x60000000) == 0x60000000)
+                   for start, length, raw, raw_size, characteristics in sections)
+
+    result = set()
+    for entry in range(address, address + size - 11, 12):
+        begin, unwind = read32(entry), read32(entry + 8)
+        header = read32(unwind) if ((unwind is not None) and ((unwind & 1) == 0)) else None
+        # UNWIND_INFO: Version and Flags (a handler 1, 2, chained 4), SizeOfProlog, CountOfCodes, FrameRegister
+        if (header is None) or (((header >> 3) & 4) != 0) or (((header >> 3) & 3) == 0):
+            continue
+        table = unwind + 4 + 2 * ((((header >> 16) & 0xff) + 1) & ~1) + 4
+        number = read32(table)
+        if (number is None) or (number == 0) or (number > 256):
+            continue
+        records = [tuple(read32(table + 4 + 16 * record + 4 * field) for field in range(4)) for record in range(number)]
+        if all((None not in (first, last, handler, target)) and (first < last) and code(first) and code(last - 1)
+               and ((handler == 1) or code(handler)) and ((target == 0) or code(target))
+               for first, last, handler, target in records) and any((record[3] != 0) for record in records):
+            result.add(base + begin)
+    return result
+
+
 def implemented_functions(file):
     # Functions of a provider: LIBRARY_IMPORT(Name) and { "Name", ... } entries of Kernel32.c or Exception.c
     candidates = [os.path.join(HERE, file), os.path.join(HERE, '..', 'Loader', file)]
@@ -141,6 +193,7 @@ def main():
 
     path = sys.argv[1]
     base, exports, imports = read_pe(path)
+    scopes = read_scopes(path)
     wanted = sys.argv[2:] or sorted(name for name, target in exports.items() if isinstance(target, int))
     provided = implemented_functions('Kernel32.c')
     handled = implemented_functions('Exception.c') or set(EXCEPTIONS)
@@ -201,7 +254,8 @@ def main():
         return result
 
     print('DLL: %s, %d exports checked, the walk follows direct calls only' % (path, len(roots)))
-    verdicts = []
+    verdicts, needs, union, conditions = [], [], [], []
+    names = dict((base + target, name) for name, target in exports.items() if isinstance(target, int))
 
     for name, root in sorted(roots.items()):
         seen, todo = set(), [root]
@@ -223,7 +277,7 @@ def main():
                 if segment:
                     segments.setdefault((segment.group(1), int(segment.group(2), 0)), address)
 
-        missing, beyond, optional = [], [], []
+        missing, beyond, optional, implemented = [], [], [], []
         print('\n%s: %d functions reached' % (name, len(seen)))
         for (module, function), caller in sorted(reached.items()):
             lower = module.lower()
@@ -232,6 +286,7 @@ def main():
                 beyond.append(function)
             elif lower in ('kernel32.dll', 'kernel32') and function in provided:
                 state = 'implemented in Kernel32.c'
+                implemented.append(function)
             elif lower in ('kernel32.dll', 'kernel32', 'ntdll.dll', 'ntdll') and function in handled:
                 state = 'implemented in Exception.c (an optional provider: link its object)'
                 optional.append(function)
@@ -266,9 +321,42 @@ def main():
         else:
             verdicts.append('%s: covered' % name)
 
+        # Needed by what is reached; the conditions depend on what the host wants of the DLL
+        parts, condition = [], []
+        if implemented:
+            parts.append('Kernel32.c')
+        if any(register == 'gs' for register, offset in segments):
+            parts.append('PrepareLibraryThread()')
+        raising = [function for function in optional if function in RAISERS]
+        if raising:
+            parts.append('Exception.c')
+        union += [part for part in parts if part not in union]
+        if raising:
+            parts[-1] = 'Exception.c (raises: %s)' % ', '.join(raising)
+        excepting = sorted(function for function in seen if function in scopes)
+        if excepting:
+            condition.append('if faults have to reach __except in %s: %sRegisterLibrarySignalHandler()' % (
+                ', '.join(names.get(function, '0x%x' % function) for function in excepting),
+                '' if raising else 'Exception.c, '))
+            conditions += [function for function in excepting if function not in conditions]
+        if optional and not raising:
+            condition.append('if %s must not abort (%s nothing): Exception.c' % (
+                ', '.join(optional), 'it raises' if (len(optional) == 1) else 'they raise'))
+        needs.append('%s: %s' % (name, '; '.join([', '.join(parts) or 'nothing beyond LoadLibrary.c'] + condition)))
+
     print('\nVerdict:')
     for verdict in verdicts:
         print('  ' + verdict)
+
+    print('\nNeeds (direct calls only, a lower bound):')
+    for need in needs:
+        print('  ' + need)
+    print('  all of them: %s%s' % (', '.join(union) or 'nothing beyond LoadLibrary.c',
+                                   '; if faults have to reach __except in %d function%s: %sRegisterLibrarySignalHandler()'
+                                   % (len(conditions), '' if (len(conditions) == 1) else 's',
+                                      '' if ('Exception.c' in union) else 'Exception.c, ')
+                                   if conditions else ''))
+    print('  AttachLibrary(), the stack and the bridges: loadlibrary-check tells them for the whole image')
 
 
 if __name__ == '__main__':

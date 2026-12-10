@@ -162,14 +162,17 @@ The full example is `Examples/Call.c`.
 
 - `Tools/loadlibrary-check [--attach] library.dll` loads the DLL with the real
   loader and tells why it fails, what stays unresolved (grouped by the side of
-  the line), and with `--attach` whether `DllMain` passes.
+  the line), with `--attach` whether `DllMain` passes, and which parts of the
+  loader the DLL needs (`Kernel32.c`, `AttachLibrary`, the TEB, the stack,
+  `Exception.c`, the handler of faults, the bridges).
 - `Loader/FrameBridge.c` and `Loader/SymbolBridge.c` are optional: link their
   objects like `Kernel32.o`, and the usual `backtrace()`, `_Unwind_Backtrace`,
   libunwind and `dladdr` of a fault handler go through DLL frames and name
   them. `Loader/Exception.c` is linked the same way.
 - `Tools/LibraryCheck.py library.dll [export ...]` walks the call graph from
   the exports you need (with `objdump`) and lists the imports and TEB fields
-  they reach, so error paths can be told from normal work.
+  they reach, so error paths can be told from normal work, and the parts of
+  the loader each export needs.
 
 ## Documentation
 

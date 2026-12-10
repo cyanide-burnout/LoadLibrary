@@ -20,7 +20,7 @@ Files:
 | `Tests/FrameBridgeTest.c` | Traces from a callback and from a signal handler through DLL frames, with libgcc, libunwind and a baseline without the bridge |
 | `Tests/SymbolBridgeTest.c` | `dladdr`, `dlsym`, `dl_iterate_phdr` on wrapped images, a trace named by `dladdr` alone |
 | `Tests/LoadLibraryTest.py`, `Tests/LoadLibraryTest.c` | Generator of small test DLLs (no Windows toolchain needed) and the test of the loader on them |
-| `Tools/LibraryCheck.c`, `Tools/LibraryCheck.py` | `loadlibrary-check` (does the DLL load, what is unresolved, does `DllMain` pass) and the static check of what the needed exports reach |
+| `Tools/LibraryCheck.c`, `Tools/LibraryCheck.py` | `loadlibrary-check` (does the DLL load, what is unresolved, does `DllMain` pass, which parts of the loader it needs) and the static check of what the needed exports reach and need |
 | `Examples/Call.c` | The smallest use: load a DLL, call an export |
 | `Documentation/TODO.md` | Known gaps and how to close them |
 
@@ -758,7 +758,33 @@ module gets:
 - with `--attach`, `DllMain` runs in a child process (`AttachLibrary`): it
   passes, returns FALSE, or aborts on an unresolved import named in the
   output. The exit status is 1 when the DLL does not load or `DllMain`
-  does not pass, so scripts can use it.
+  does not pass, so scripts can use it;
+- the parts of the loader that the DLL and its dependencies need, in the order
+  a host takes them up, each with what calls for it (left out beyond the line,
+  where the verdict says Wine):
+  - `Kernel32.c`: needed when imports are bound to it;
+  - `AttachLibrary()`: advised with `DllMain` or TLS callbacks, which set up
+    the CRT; only exports that keep off the state of the CRT go without it;
+  - `PrepareLibraryThread()`: needed with static TLS or reads of the TEB
+    through `gs:` at fixed offsets (`__chkstk` reads `StackLimit`), found by a
+    scan of the bytes of code that finds the same instructions as `objdump` on
+    images of MSVC, MinGW and clang; `Kernel32.c` keeps errors and TLS slots
+    per thread without it;
+  - the stack (`PrepareLibraryStack()`): optional, a known size and no stale
+    data of the host on it;
+  - `Exception.c`: needed when an import raises (`RaiseException`,
+    `RtlRaiseException`: C++ `throw` of MSVC and of libgcc, explicit raises).
+    Its other imports (`RtlUnwindEx` of handlers, `RtlCaptureContext` and
+    `RtlVirtualUnwind` of the reports of the CRT) do not call for it alone:
+    without a raise only a fault makes an exception, and faults stay signals
+    without the handler;
+  - `RegisterLibrarySignalHandler()`: optional, with the count of functions
+    with `__except`. Images of MSVC do not name `__C_specific_handler`, so its
+    scope tables are told by their shape (records whose ranges and handlers
+    lie in code); a static CRT has a few of its own;
+  - `FrameBridge.c` and `SymbolBridge.c`: optional, with the count of
+    functions with unwind data;
+  - a provider of its own: when imports that nothing binds remain.
 
 **`LibraryCheck.py library.dll [export ...]`** tells what the exports you
 need actually reach. It parses the PE, disassembles it with `objdump` (binutils
@@ -771,7 +797,14 @@ or LLVM) and walks the call graph from the exports over direct calls:
   `PrepareLibraryThread` or not;
 - for each reached import, the function that calls it, so an error path
   (`__report_gsfailure`, a fatal message of the runtime) can be told from
-  normal work.
+  normal work;
+- the parts of the loader each export needs, and all of them together:
+  `Kernel32.c` for the imports it implements, `PrepareLibraryThread()` for
+  reads of the TEB, `Exception.c` for a raise. Two conditions follow:
+  `RegisterLibrarySignalHandler()` (with `Exception.c`) if faults have to
+  reach `__except` of a reached function (named when it is an export: the
+  scope tables are not reached by calls, the dispatcher runs them), and
+  `Exception.c` if its functions reached that raise nothing must not abort.
 
 Indirect calls through registers and tables of pointers are not followed, so
 the result is a lower bound. Check by hand that function pointers in `.data`
