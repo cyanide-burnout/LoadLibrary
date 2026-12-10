@@ -29,7 +29,10 @@ tools of the host need to know nothing about PE:
   name them (`SymbolBridge.c`);
 - Win32 functions a DLL calls are functions of the host behind providers;
 - an exception a DLL does not handle comes out where the host can take it:
-  at a guard (`TryLibraryCall`), or as a report and an abort (`Exception.c`).
+  at a guard (`TryLibraryCall`), or as a report and an abort (`Exception.c`);
+- a fault of the processor inside a DLL is an exception of Windows there, and
+  one nothing handles a signal for the handlers of the host, from the
+  instruction in the DLL (`RegisterLibrarySignalHandler`).
 
 Windows is emulated only where Linux has nothing to translate to, and only
 for the frames of DLLs: the TEB on `gs:`, the dispatch of SEH. Wine does the
@@ -85,7 +88,11 @@ unexpected call is never silent.
   frames are unwound (with the type, what() and bytes of a C++ exception of
   MSVC copied before, and its object destroyed as by `catch (...)`); outside
   of guards such an exception goes to
-  `SetUnhandledExceptionFilter`, then is reported and aborts. Checked on
+  `SetUnhandledExceptionFilter`, then is reported and aborts. Faults of the
+  processor inside DLLs (an access violation, a division by zero, an illegal
+  instruction) are raised as Windows raises them once the host calls
+  `RegisterLibrarySignalHandler()`, other faults and signals go to the
+  handlers the host had. Checked on
   generated DLLs, on `__try` code of clang, on C++ exceptions of MinGW g++
   (libgcc and libstdc++ as they are) and of the static CRT of MSVC
   (`__CxxFrameHandler3` in a DLL built by clang-cl, which also runs stdio and
@@ -100,8 +107,7 @@ unexpected call is never silent.
 
 ## Where the line is
 
-Everything past that is Windows itself, which is what Wine is for: faults of
-the processor as exceptions (a `__try` around an access violation), the
+Everything past that is Windows itself, which is what Wine is for: the
 dynamic CRT (`vcruntime140`, `msvcp140`, `ucrtbase`), files past what stdio of
 a static CRT does with them (directories, attributes, sharing modes,
 overlapped I/O), consoles, the registry, real locales, 32-bit images and images

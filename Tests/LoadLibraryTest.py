@@ -38,7 +38,12 @@
 #          CatchBlock(record) is a consolidation callback: it continues Catcher and raises 0xe0000006 first when
 #          ExceptionInformation[1] is set; Nested(code, flags) calls Thrower() under NestedHandler, which reports
 #          the code and flags (Note(6), Note(7)) and raises 0xe0000008 while it handles 0xe0000007;
-#          Relay(code, flags) calls Middle() inside __try/__except(RelayFilter) and returns the code
+#          Relay(code, flags) calls Middle() inside __try/__except(RelayFilter) and returns the code;
+#          leaves without .pdata that fault: Touch(address) reads it, Poke(address, value) writes it, Divide(value,
+#          divisor) divides at DivideFault, Stop() is ud2, Overflow() is int 4 (the trap of an overflow),
+#          FailFast() is __fastfail (int 0x29), Vector(address,
+#          buffer) reads address with 32 bytes of buffer in YMM1 and writes them after, to the next 32 bytes of buffer,
+#          Spin(flags) sets flags[1] and waits for flags[0]
 #
 # usage: LoadLibraryTest.py <output directory>
 
@@ -654,6 +659,27 @@ def main():
     code.label('RelayExcept')
     code.emit(b'\x48\x83\xc4\x28\xc3')                   # add rsp, 0x28; ret: the code is in eax
     code.label('RelayEnd')
+    code.label('Touch')
+    code.emit(b'\x8b\x01\xc3')                           # mov eax, [rcx]; ret
+    code.label('Poke')
+    code.emit(b'\x89\x11\xc3')                           # mov [rcx], edx; ret
+    code.label('Divide')
+    code.emit(b'\x89\xc8\x41\x89\xd0\x99')               # mov eax, ecx; mov r8d, edx; cdq
+    code.label('DivideFault')
+    code.emit(b'\x41\xf7\xf8\xc3')                       # idiv r8d; ret
+    code.label('Stop')
+    code.emit(b'\x0f\x0b\xc3')                           # ud2; ret
+    code.label('Overflow')
+    code.emit(b'\xcd\x04\xc3')                           # int 4; ret
+    code.label('FailFast')
+    code.emit(b'\xcd\x29\xc3')                           # int 0x29; ret
+    code.label('Vector')
+    code.emit(b'\xc5\xfe\x6f\x0a\x8b\x01')               # vmovdqu ymm1, [rdx]; mov eax, [rcx]
+    code.emit(b'\xc5\xfe\x7f\x4a\x20')                   # vmovdqu [rdx + 32], ymm1
+    code.emit(b'\xc5\xf8\x77\xc3')                       # vzeroupper; ret
+    code.label('Spin')
+    code.emit(b'\xc7\x41\x04\x01\x00\x00\x00')           # mov dword [rcx + 4], 1
+    code.emit(b'\xf3\x90\x8b\x01\x85\xc0\x74\xf8\xc3')   # pause; mov eax, [rcx]; test eax, eax; je pause; ret
     for label, target in (('SpecificHandler', 'ntdll.dll!__C_specific_handler'), ('Filter', 'TEST.dll!Filter'),
                           ('RelayFilter', 'TEST.dll!RelayFilter'), ('Finally', 'TEST.dll!Finally'), ('Handler', 'TEST.dll!Handler')):
         code.label(label)
@@ -678,7 +704,9 @@ def main():
                              'TEST.dll': ['Note', 'Filter', 'RelayFilter', 'Finally', 'Handler']},
                             [(label, ('code', label)) for label in ('Guarded', 'GuardedTry', 'GuardedExcept', 'Middle', 'Thrower', 'ThrowerCall',
                                                                     'ThrowerRelease', 'ThrowerPops', 'ThrowerEnd', 'Catcher', 'CatchBlock',
-                                                                    'Nested', 'Relay', 'Filter')], {},
+                                                                    'Nested', 'Relay', 'Filter', 'Touch', 'Poke', 'Divide',
+                                                                    'DivideFault', 'Stop', 'Overflow', 'FailFast', 'Vector',
+                                                                    'Spin')], {},
                             pdata=unwind_info)
 
     for name, image in images.items():

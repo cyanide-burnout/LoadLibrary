@@ -8,12 +8,12 @@ Files:
 
 | File | What |
 |---|---|
-| `Loader/LoadLibrary.h` | API: `LoadLibrary`, `GetProcAddress` (also by `LIBRARY_ORDINAL`), `FreeLibrary`, `PatchLibrary`, `PrepareLibraryThread`, `PrepareLibraryStack`, `MakeLibraryCall`, `SetLibraryStack`, `GetLibrarySecurityCookie`, `TryLibraryCall`, `AttachLibrary`, `GetLibraryLastError`, `GetLibraryUnresolvedImports`, `GetLibraryAddressName`, `SetLibraryReport`, providers (`LIBRARY_PROVIDER`, `LIBRARY_IMPORT`, `RegisterLibraryProvider`, `FindLibraryImport`), observers (`LIBRARY_OBSERVER`, `RegisterLibraryObserver`) |
+| `Loader/LoadLibrary.h` | API: `LoadLibrary`, `GetProcAddress` (also by `LIBRARY_ORDINAL`), `FreeLibrary`, `PatchLibrary`, `PrepareLibraryThread`, `PrepareLibraryStack`, `MakeLibraryCall`, `SetLibraryStack`, `GetLibrarySecurityCookie`, `TryLibraryCall`, `RegisterLibrarySignalHandler`, `AttachLibrary`, `GetLibraryLastError`, `GetLibraryUnresolvedImports`, `GetLibraryAddressName`, `SetLibraryReport`, providers (`LIBRARY_PROVIDER`, `LIBRARY_IMPORT`, `RegisterLibraryProvider`, `FindLibraryImport`), observers (`LIBRARY_OBSERVER`, `RegisterLibraryObserver`) |
 | `Loader/LoadLibrary.c` | Loader: mapping, relocations, imports, exports, protections, TEB, TLS, registries of providers and modules |
 | `Loader/Kernel32.c` | KERNEL32.dll functions on top of Linux, the provider registers itself (no header: nothing refers to it) |
 | `Loader/FrameBridge.c` | Optional observer: unwind information of DLLs (`.pdata`) translated into DWARF CFI for libgcc and libunwind, so traces pass through DLL frames |
 | `Loader/SymbolBridge.c` | Optional observer: each image inside an ELF object of ld.so, so `dladdr`, `dlsym` and `dl_iterate_phdr` know it |
-| `Loader/Exception.c` | Optional provider: structured exceptions of Windows x64 raised and handled inside DLLs (`RaiseException`, `RtlUnwindEx`, `RtlVirtualUnwind`, `__C_specific_handler`...), and guards of the host (`TryLibraryCall`) for what DLLs do not handle |
+| `Loader/Exception.c` | Optional provider: structured exceptions of Windows x64 raised and handled inside DLLs (`RaiseException`, `RtlUnwindEx`, `RtlVirtualUnwind`, `__C_specific_handler`...), guards of the host (`TryLibraryCall`) for what DLLs do not handle, faults of the processor in DLLs as exceptions (`RegisterLibrarySignalHandler`) |
 | `Tests/Kernel32Test.c` | Calls the provider's functions through ms_abi pointers |
 | `Tests/ExceptionTest.c` | Exceptions raised and handled inside a generated DLL: filters, termination handlers, consolidation, nested and collided ones, guards of the host, `RtlVirtualUnwind` |
 | `Tests/WineOracle.c`, `Tests/WineOracle.py` | The same scenarios, `RtlVirtualUnwind` at every instruction of the generated DLLs, a DLL of clang with `__try`/`__except`/`__finally` and a DLL with C++ exceptions built by MinGW g++ and by clang-cl with the static CRT of MSVC (which also runs stdio and files of its CRT), run here and under Wine and compared (`make wine-oracle`; `WineGuard.S`, `WineRunner.c`, `WineSEH.c`, `WineCxx.cpp` are the Windows side) |
@@ -39,6 +39,7 @@ nothing about PE.
 | Exports and functions of `.pdata` | Symbols of an ELF object of ld.so for `dladdr`, `dlsym` and gdb | `SymbolBridge.c` |
 | Imports of Win32 | Functions of the host behind providers | `Kernel32.c`, providers |
 | An exception the DLL does not handle | The record at a guard of the host, or a report and an abort | `Exception.c`, `TryLibraryCall` |
+| A fault of the processor in a DLL | An exception of Windows there; a signal for the handlers of the host when nothing handles it | `Exception.c`, `RegisterLibrarySignalHandler` |
 
 Windows is emulated only where Linux has nothing to translate to, and only
 for the frames of DLLs: the TEB and the PEB on `gs:`, the dispatch of SEH
@@ -79,10 +80,6 @@ statically linked CRT, their relocations, imports, dependencies, static TLS,
 `DllMain` and the startup of the CRT. Everything past that is Windows itself,
 which is what Wine exists for:
 
-- faults of the processor as Windows exceptions: a `__try` around an access
-  violation or a division by zero needs Linux signals translated into
-  exceptions (exceptions raised by code, SEH and C++ `throw` included, are
-  handled by the optional `Exception.c`, see Exceptions below);
 - the dynamic CRT: `vcruntime140.dll`, `msvcp140.dll` and `ucrtbase.dll`, which
   import hundreds of functions of NTDLL and KERNEL32;
 - files past what stdio of a static CRT does with them (directories,
@@ -102,7 +99,7 @@ To see on which side a DLL is, run the tools of Assessing a new DLL below:
 - `RaiseException`, `RtlUnwindEx` or `__C_specific_handler` reachable from the
   exports in normal work (not only from `__report_gsfailure`): exceptions,
   link `Exception.c`; a `__try` that has to catch a fault of the processor:
-  Wine;
+  link it and call `RegisterLibrarySignalHandler()`;
 - imports of `msvcrt.dll` from a DLL of MinGW: its static libgcc and
   libstdc++ call a few functions of memory and strings in normal work (stdio
   only to report `std::terminate`), a provider of the host covers them, as
@@ -350,7 +347,7 @@ crypto cores, where the caller allocates the context and the export works on it.
 | Fields of the TEB or PEB beyond the ones above | Wrong values (zero) | Fill them in `PrepareLibraryThread` |
 | Locale beyond Latin-1, the environment of the process | Characters above 0xff have no type, `GetEnvironmentStrings` is empty | Extend `Kernel32.c` |
 | SEH or C++ exceptions thrown inside the DLL | abort in `RtlUnwindEx` / `RaiseException` | Link `Exception.c` (see Exceptions) |
-| `__try` around a fault of the processor (access violation, division by zero) | The signal (SIGSEGV, SIGFPE) kills the process | Wine |
+| `__try` around a fault of the processor (access violation, division by zero) | The signal (SIGSEGV, SIGFPE) kills the process | `RegisterLibrarySignalHandler()` of `Exception.c` (see Exceptions) |
 | 32-bit DLL | Refused at load | Not possible in a 64-bit process |
 
 Backtraces of crashes stop at DLL frames: the DLL has `.pdata` but no DWARF.
@@ -607,11 +604,123 @@ after the first destructor, or the process crashes. Here the guard gets the
 exception of g++ (`0x20474343`, the object in the first parameter) after all
 destructors ran.
 
+Faults of the processor become exceptions once the host calls
+`RegisterLibrarySignalHandler()` (a weak reference in `LoadLibrary.h`, as
+`TryLibraryCall`). It installs one handler of SIGSEGV, SIGBUS, SIGILL and
+SIGFPE for the process by `sigaction`, keeps the actions it replaces, and
+learns of the images by an observer (a table of their ranges, a sequence per
+slot, that the handler reads without the lock). A fault of the processor
+(`si_code` above 0, not a signal sent by `kill()`) whose instruction lies
+inside an image, on the stack the TEB describes with 32 KB below it, is
+raised as Windows raises it:
+
+- the record, as Wine maps the vector of the processor and the code of Linux:
+  an access violation (`0xc0000005`) with the access (0 read, 1 write, 8
+  execute, from the error code of the page fault) and the address, ~0 as the
+  address of a protection fault; an integer division by zero (`0xc0000094`);
+  an illegal instruction (`0xc000001d`); a misaligned access (`0x80000002`);
+  an integer overflow (`0xc0000095`) for `int 4`, a trap, at the instruction
+  after it; an illegal instruction for `#VE` of TDX and for `#VC` of SEV the
+  kernel of the guest does not handle (`BUS_OBJERR`); an exception of floating
+  point that the code unmasked (`0xc000008e` and the others by `si_code`; of
+  SSE with MXCSR in the second parameter);
+- the CONTEXT: the registers of the `ucontext`, the FXSAVE image of the x87
+  and SSE state included. A filter sees the registers of the fault and may
+  change them; `EXCEPTION_CONTINUE_EXECUTION` resumes by `rt_sigreturn` on
+  the frame of the signal with them in it, so the kernel also restores the
+  extended state of XSAVE (upper halves of YMM, AVX-512) that host code in
+  the dispatch does not preserve, as Windows and Wine keep it;
+- the dispatch does not run in the handler of the signal, and the handler
+  touches no TLS (in a module loaded by `dlopen()` the first access to
+  dynamic TLS may allocate): it returns into a trampoline below the frame of
+  the signal, which stays the state of the fault. The registers changed to
+  get there wait in `__reserved1` of the frame, which the kernel neither
+  writes nor reads; a frame on the alternate stack is copied below the fault
+  first, where no later signal overwrites it; the TEB comes by
+  `arch_prctl(ARCH_GET_GS)`. The trampoline clears the x87 unit and MXCSR for
+  the dispatch and raises. Filters, handlers and guards then run as for an
+  exception raised by code, on the same stack, free of the limits of a
+  handler of a signal.
+
+Everything else goes to the action that was there before: a fault of the
+host, a signal sent, a machine check of memory (`BUS_MCEERR_AR`, and
+`BUS_MCEERR_AO`, which comes at no access of the thread), a signal of the
+kernel no fault raised (`SI_KERNEL` of SIGBUS without the vector of a fault
+of a segment or of the stack, of SIGSEGV without that of a protection fault
+or a `#VE` of TDX: a frame of a signal it could not build, a broken area of
+rseq), `BUS_ADRALN` without the vector of an alignment check (the detection
+of a bus lock sends it by `#DB`, after its instruction), a fault in a thread
+with a shadow stack of CET, a fault close to the end of the stack. It is
+delivered as the kernel would: the handler gets the siginfo and the ucontext
+with the mask the code it interrupts had, its `sa_mask` and the signal
+(without `SA_NODEFER`) blocked; the handler of the loader has that mask and
+`SA_ONSTACK`, `SA_RESTART`, `SA_NODEFER` of the action, so the kernel sets
+it (inside `sigsuspend()` too), after the dispatch the loader sets it from
+the mask of the fault. On the alternate stack for `SA_ONSTACK`; the
+alternate stack disarmed for `SS_AUTODISARM` until the frame comes back, on
+any stack; with `errno` of the code it interrupts, which keeps what the
+handler leaves; once for `SA_RESETHAND` (then the default action is the one
+before, the handler of the loader stays). A signal sent to be ignored is
+dropped, the call it interrupts restarted when it can be (the handler of the
+loader has `SA_RESTART` for an ignored action). Under the default action,
+which the kernel also sets for a signal of its own to be ignored
+(`BUS_MCEERR_AO` aside, which it sends as any other), a fault comes again;
+any other signal (`BUS_MCEERR_AR` too: another thread may have mapped the
+page meanwhile; the trap of `int 4`, which leaves RIP past it) is sent again
+with its siginfo and opened in the mask, since it came while the thread had
+it open (inside `sigsuspend()` too, whose mask comes back after). A fault in
+a DLL that nothing handles (no `__except`, no guard, the filter of
+`SetUnhandledExceptionFilter` does not continue it) is reported and
+delivered so from its frame after the dispatch: a crash reporter of the host
+gets it in the frame of the DLL as if the loader were not there, and when
+its handler returns, `rt_sigreturn` restores the frame with what the handler
+changed, the handlers and guards below where it goes on dropped. The host
+calls the function once, after it has installed its own handlers of these
+signals; one installed later sees faults of DLLs first and has to chain to
+the one before it.
+
 Limits:
 
-- faults of the processor (SIGSEGV, SIGFPE, SIGILL) are not exceptions, they
-  stay signals: a `__try` around an access violation or a division by zero
-  does not catch it. Translating them is Wine's work;
+- without `RegisterLibrarySignalHandler()` faults of the processor stay
+  signals. With it an overflow of the stack and a fault within 32 KB of its
+  end do too (the kernel delivers no signal on a stack that overflowed;
+  `STATUS_STACK_OVERFLOW` would take an alternate stack per thread), as do
+  `__fastfail` (`int 0x29`, which no handler sees in Windows either),
+  breakpoints (`int3`, SIGTRAP), faults in a thread without a TEB and in the
+  257th image loaded at once; a privileged instruction is an access violation
+  at ~0 (not `STATUS_PRIVILEGED_INSTRUCTION`), a SIGBUS of a file mapped past
+  its end an access violation (not `STATUS_IN_PAGE_ERROR`). A signal of the
+  kernel no fault raised is told by the vector of the last fault of the thread
+  (`REG_TRAPNO`): after a protection fault, a `#VE` or an `int 4` of the same
+  thread a SIGSEGV of it passes for that. A signal of the kernel that does not
+  come again (`BUS_MCEERR_AR`, an `int 4` nothing handles, the other
+  `SI_KERNEL`) is sent again from the handler of the loader for the default
+  action: a core dump has the registers there (those of the instruction are in
+  the frame of the signal), and the init of a PID namespace, which ignores a
+  signal sent for the default action, goes on. A signal the process sends
+  itself with a code of the kernel (si_code above 0, which it alone may send)
+  passes for one of the kernel: for a fault in a DLL, for a signal not to be
+  ignored. A fault for the default action that does not come again (another
+  thread mapped the page meanwhile) leaves the default action in place of the
+  handler of the loader. A fault in a DLL while the thread blocks its signal
+  ends the process (the kernel sets the default action for it) without an
+  exception, as without the loader. A stack fault (`#SS`, a non-canonical
+  address based on RSP or RBP) is an access violation at ~0, where Wine raises
+  `EXCEPTION_STACK_OVERFLOW`;
+- a signal sent to an ignored action comes to the handler of the loader, which
+  drops it: a call it interrupts that cannot be restarted (`sleep()`,
+  `poll()`, `epoll_wait()`, `sigsuspend()`, `pause()`) returns `EINTR`, where
+  the kernel drops the signal unseen. A handler of the host is called as a
+  function, not through the `SA_RESTORER` of its action. After the dispatch it
+  runs with the PKRU and the floating point state the dispatch left, not the
+  fresh state the kernel gives a handler, and signals open in the thread may
+  come between the fault and the handler;
+- a shadow stack of CET is not followed: unwinds, continues (by
+  `RtlRestoreContext` and by `rt_sigreturn` on the frame of a fault) and
+  `longjmp()` of Windows code move RSP without it and fail in a thread that
+  has one. Faults of a thread with one stay signals,
+  `RegisterLibrarySignalHandler()` returns -1 when the thread of its first
+  call has one;
 - no dynamic function tables (`RtlAddFunctionTable`): code generated at run
   time has no `.pdata`. No vectored handlers (`AddVectoredExceptionHandler`);
 - a handler or filter left by a `longjmp()` of the host stays in the list of
@@ -932,62 +1041,103 @@ test:
   one; a guard inside a filter of the DLL, nearer than the dispatch that
   called the filter; an exception the host raises, with its flags and
   parameters;
-- `RtlCaptureContext` and `RtlRestoreContext`, plain and with
-  `STATUS_LONGJUMP`;
-- an exception nothing handles aborts, also when the filter of
-  `SetUnhandledExceptionFilter` continues the search, and goes on when it
-  continues execution; a filter left by `longjmp()` gets the next one (in
-  child processes).
+- faults of the processor in leaves without `.pdata` (with
+  `RegisterLibrarySignalHandler`, after handlers of the test: of SIGSEGV with
+  `SA_ONSTACK` and a mask, of SIGBUS with `SA_RESETHAND`, SIGILL ignored): a
+  read of NULL, a write, an execution of the headers, a division by zero,
+  `ud2`, `int 4`, each with its code, access, address and the context of the
+  fault for the filter; one continued by a filter that points RCX elsewhere,
+  also with 32 bytes in YMM1, stored after the fault to another place, whose
+  upper half the filter clears; one taken by a guard; a fault of the host, a
+  signal sent and `__fastfail` in the DLL going to the handler of the test on
+  its alternate stack with its mask, a signal inside `sigsuspend()` with the
+  mask of `sigsuspend()`; a fault nothing handles that this handler repairs
+  through the ucontext, on its alternate stack disarmed for `SS_AUTODISARM`
+  and armed again after; an ignored signal staying ignored and a `read()` it
+  interrupts restarted, the handler of SIGBUS running once and `errno` as it
+  leaves it; - `RtlCaptureContext` and `RtlRestoreContext`, plain and with
+  `STATUS_LONGJUMP`; - an exception nothing handles aborts, also when the
+  filter of `SetUnhandledExceptionFilter` continues the search, and goes on
+  when it continues execution; a filter left by `longjmp()` gets the next one;
+  a fault nothing handles is reported and gets to the handler of the test from
+  the instruction in the DLL, which ends the process by SIGSEGV when it lets
+  it; `ud2` nothing handles ends it by SIGILL, which the host ignores, a
+  SIGBUS after the one of `SA_RESETHAND` by the default action, and so do a
+  machine check of memory (`BUS_MCEERR_AO`) and a SIGBUS of `SI_KERNEL` after
+  a fault of a page that come while a thread spins in the DLL under
+  `__except`, and a SIGFPE for the default action that comes inside
+  `sigsuspend()` (in child processes); started anew in a mode, with actions of
+  their own before the handler of the loader, `int 4` nothing handles ends a
+  child by SIGSEGV under the default action, and a fault nothing handles comes
+  to a handler without `SA_ONSTACK` with the alternate stack of
+  `SS_AUTODISARM` disarmed, both after the filter of
+  `SetUnhandledExceptionFilter` saw them.
 
 All of it on the stack of the thread, on a stack of the loader, and in two
 threads at once (thousands of checks). The test fails when the nested flag,
 the restore of XMM registers, the pruning of the running handlers, the order
 of guards and handlers, the TEB given back, the unwind to a guard or the end
 of a filter left by `longjmp()` is taken out of `Exception.c`, and hangs
-without the collision.
+without the collision; it fails too when a fault continued loses the upper
+halves of YMM, `SA_RESETHAND` or an ignored signal takes the handler of the
+loader away, the handler of the host gets the mask `sigsuspend()` restores
+or an armed alternate stack, a machine check or a signal of the kernel no
+fault raised becomes an exception of the DLL, a signal for the default
+action stays pending behind the mask `sigsuspend()` restores, an unhandled
+`int 4` is taken for a fault that comes again, a handler without
+`SA_ONSTACK` gets an armed alternate stack, a fault of a child in a mode
+skips the dispatch, a signal to an ignored action interrupts a `read()`, or
+the change of `errno` by a handler is lost.
 
 `WineOracle.c` checks the same against Wine (`make wine-oracle`, with
 mingw-w64 and Wine, clang for the last part). Built for Linux and as
 `TEST.dll` for Wine, it writes a protocol of the scenarios of
-`ExceptionTest.c`, of `RtlLookupFunctionEntry` and `RtlVirtualUnwind` at
-every instruction of `X.dll` and `Y.dll` (the handler and its data, the
-frame, every nonvolatile register, the context pointers), of
-`RtlCaptureContext` and `RtlRestoreContext`, of the filter of
+`ExceptionTest.c` (faults of the processor in `Y.dll` included: the record,
+the address and the registers its filter sees, `int 4`, a read continued,
+YMM1 kept across one, a fault at a guard), of `RtlLookupFunctionEntry` and
+`RtlVirtualUnwind` at every instruction of `X.dll` and `Y.dll` (the handler
+and its data, the frame, every nonvolatile register, the context pointers),
+of `RtlCaptureContext` and `RtlRestoreContext`, of the filter of
 `SetUnhandledExceptionFilter`, of a DLL built by clang with
 `__try`/`__except`/`__finally` and no CRT, and of a DLL built by MinGW g++
 with its static libgcc and libstdc++ (C++ `throw` through destructors,
 `catch` that does not match, rethrow, a new exception thrown from a `catch`
 block, an exception thrown and caught in a destructor during an unwind,
-`std::out_of_range` of libstdc++, the static constructor of its CRT, the same
-in two threads and on a stack of the loader, and exceptions that leave it to a
-guard with and without destructors on the way), and of the same source built
-by clang-cl with the static CRT of MSVC (`/MT /EHsc`, with `XWIN` naming the
-CRT and SDK of Microsoft that `xwin splat` unpacks: `__CxxFrameHandler3` of
-vcruntime, `std::out_of_range` of its STL, the startup of vcruntime and the
-UCRT; then `printf()` to the standard output, a file written in text mode and
-read back in binary and in text mode, sought, told, appended, renamed onto an
-existing name, renamed and removed through the UCRT, and searches of
-`FindFirstFileExA`, a file of `CreateFileA` moved over by `SetFilePointer`
-and `GetModuleHandleExW` by an address called directly, the files on a stack
-of the loader too);
-`WineOracle.py` compares the two line by line: the order of filters,
-handlers and termination handlers, the flags, the fields of the dispatcher
-context in both phases, the frames, results and registers. The DLLs of clang,
-MinGW g++ and clang-cl are optional: a mode runs only when `make` built its
-DLL, the verdict names the skipped ones, and `REQUIRE` lists the modes that
-must run (`make wine-oracle REQUIRE="mingw msvc"`). With Wine 10.0 they are the same but for two
-differences of Wine, which the script counts as known: its
-`__C_specific_handler` unwinds to an `__except` block with 0 in RAX, where the
-code of compilers expects the exception code (clang reads `GetExceptionCode()`
-there from RAX; `RtlUnwindEx` gets it as the value to return), so the code is
-0 in such a block under Wine; and the `STATUS_NONCONTINUABLE_EXCEPTION` of a
+`std::out_of_range` of libstdc++, the static constructor of its CRT, the
+same in two threads and on a stack of the loader, and exceptions that leave
+it to a guard with and without destructors on the way), and of the same
+source built by clang-cl with the static CRT of MSVC (`/MT /EHsc`, with
+`XWIN` naming the CRT and SDK of Microsoft that `xwin splat` unpacks:
+`__CxxFrameHandler3` of vcruntime, `std::out_of_range` of its STL, the
+startup of vcruntime and the UCRT; then `printf()` to the standard output, a
+file written in text mode and read back in binary and in text mode, sought,
+told, appended, renamed onto an existing name, renamed and removed through
+the UCRT, and searches of `FindFirstFileExA`, a file of `CreateFileA` moved
+over by `SetFilePointer` and `GetModuleHandleExW` by an address called
+directly, the files on a stack of the loader too; and faults of the
+processor under `__try` of the CRT: a read of NULL, a write, an integer and
+an SSE division by zero, `ud2`, a read continued by its filter, a
+`__finally` in the unwind, a fault that leaves the DLL to a guard, on a
+stack of the loader too); `WineOracle.py` compares the two line by line: the
+order of filters, handlers and termination handlers, the flags, the fields
+of the dispatcher context in both phases, the frames, results and registers.
+The DLLs of clang, MinGW g++ and clang-cl are optional: a mode runs only
+when `make` built its DLL, the verdict names the skipped ones, and `REQUIRE`
+lists the modes that must run (`make wine-oracle REQUIRE="mingw msvc"`); a
+DLL that lacks an export it is built with ends its mode with status 3 on
+both sides. With Wine 10.0 they are the same but for two differences of
+Wine, which the script counts as known: its `__C_specific_handler` unwinds
+to an `__except` block with 0 in RAX, where the code of compilers expects
+the exception code (clang reads `GetExceptionCode()` there from RAX;
+`RtlUnwindEx` gets it as the value to return), so the code is 0 in such a
+block under Wine; and the `STATUS_NONCONTINUABLE_EXCEPTION` of a
 noncontinuable exception continued by a filter has no inner record there,
-where Windows links the first one as its `ExceptionRecord`. An exception of g++
-that leaves the DLL through destructors is compared here only (see Exceptions:
-it ends at the guard here, Wine does not land it); the same exception of MSVC
-is found by the phase 1 of its handler, unwound to the guard and compared. An
-exception nothing handles aborts here and ends in the debugger of Wine; the
-protocol up to it is compared.
+where Windows links the first one as its `ExceptionRecord`. An exception of
+g++ that leaves the DLL through destructors is compared here only (see
+Exceptions: it ends at the guard here, Wine does not land it); the same
+exception of MSVC is found by the phase 1 of its handler, unwound to the
+guard and compared. An exception nothing handles aborts here and ends in the
+debugger of Wine; the protocol up to it is compared.
 
 `FrameBridgeTest.c` traces from a callback called by a DLL and from a signal
 handler (`ud2` in a leaf without `.pdata`) through a frame with a frame

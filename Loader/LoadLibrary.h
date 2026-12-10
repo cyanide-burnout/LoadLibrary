@@ -250,6 +250,22 @@ struct LibraryException
 
 uintptr_t TryLibraryCall(struct LibraryException* exception, LibraryCallFunction function, ...) __attribute__((weak));
 
+// Faults of the processor in Windows code as exceptions of Windows, as there: an access violation (0xc0000005 with the
+// access, 0 read, 1 write, 8 execute, and the address), a division by zero (0xc0000094), an illegal instruction
+// (0xc000001d), an exception of floating point that the code unmasked. Implemented by Exception.c: the reference is
+// weak, NULL when it is not linked. RegisterLibrarySignalHandler() installs a handler of SIGSEGV, SIGBUS, SIGILL and
+// SIGFPE for the process and keeps the actions it replaces: faults outside of PE images and signals sent by kill() go
+// to them as the kernel would deliver them (the mask, SA_ONSTACK, SA_NODEFER, SA_RESETHAND of each), as does a fault
+// nothing in Windows code or a guard handles (reported, then delivered from the frame of the fault; when the handler
+// returns, the frame with its changes is restored). A fault continued keeps the extended state of XSAVE it had (upper
+// halves of YMM). Call it after the host has installed its handlers of these signals (a crash reporter), once; a
+// handler installed later sees faults of DLLs first. An overflow of the stack and a fault within 32 KB of its end stay
+// signals, as do __fastfail, breakpoints (SIGTRAP) and machine checks of memory. The handler stays for the life of the
+// process. Returns 0 on success, -1 when a handler cannot be installed or the thread of the first call has a shadow
+// stack of CET (the dispatch does not follow it: faults of any thread with one stay signals)
+
+int RegisterLibrarySignalHandler() __attribute__((weak));
+
 // Address of the /GS cookie of MSVC in the image: from its load configuration, or the default value next to its
 // complement in the image, where the CRT keeps them (images without a load configuration). NULL when there is none
 

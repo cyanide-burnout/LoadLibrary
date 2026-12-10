@@ -2,8 +2,8 @@
 // libstdc++ and _GCC_specific_handler of libgcc, both linked statically) and MSVC.dll by clang-cl with the static CRT
 // of MSVC (/MT, __CxxFrameHandler3 of libvcruntime), each with the startup of its CRT (a static constructor). Every
 // scenario throws through two frames with destructors, which report to the host in the order they run. MSVC.dll
-// also exports scenarios of stdio and files of its CRT and of files and searches of KERNEL32, which the host runs when
-// it finds them
+// also exports scenarios of faults of the processor under __try of C, of stdio and files of its CRT and of files and
+// searches of KERNEL32, which the host runs when it finds them
 #define _CRT_SECURE_NO_WARNINGS  // fopen() of standard C, not fopen_s()
 
 #include <cerrno>
@@ -17,6 +17,8 @@
 #define NOMINMAX
 #define NOGDI  // Escape() of GDI
 #include <windows.h>
+#include <float.h>
+#include <stdint.h>
 #endif
 
 typedef void (*TraceFunction)(int value);
@@ -202,6 +204,136 @@ extern "C" __declspec(dllexport) int EscapeThrowing(int value)
 {
   ThrowThrowing(value);
   return -1;
+}
+
+#endif
+
+#ifdef _MSC_VER
+
+// Faults of the processor under __try of C (__C_specific_handler of the CRT): a read of NULL, a write, an integer and
+// an SSE division by zero (unmasked by _controlfp_s()), ud2, each taken by __except; a read continued by the filter
+// with RCX pointed to Fixed (when the read takes its address there), a read under __finally. The filter traces the
+// code, the parameters and whether the context is that of the fault. EscapeFault leaves one to the guard of the host
+// past an object with a destructor that is not run: under /EHsc the call it guards throws nothing of C++
+
+static const int Fixed = 0x5a5a5a5a;
+static volatile int One = 1;
+static volatile int Zero = 0;
+static volatile double ZeroFloat = 0.0;
+
+static volatile int* MakeFaultyAddress(int value) { return (volatile int*)(uintptr_t)value; }
+
+__attribute__((noinline)) static int ReadFaultyAddress(volatile int* address) { return *address; }
+__attribute__((noinline)) static void WriteFaultyAddress(volatile int* address, int value) { *address = value; }
+__attribute__((noinline)) static int DivideFaultyValue(int value, volatile int* divisor) { return value / *divisor; }
+__attribute__((noinline)) static double DivideFloatValue(double value, volatile double* divisor) { return value / *divisor; }
+
+__attribute__((noinline)) static int ExecuteIllegalInstruction(volatile int* flag)
+{
+  if (*flag != 0)
+    __builtin_trap();
+  return 1;
+}
+
+static int FilterProcessorFault(EXCEPTION_POINTERS* pointers)
+{
+  EXCEPTION_RECORD* record = pointers->ExceptionRecord;
+  CONTEXT* context         = pointers->ContextRecord;
+
+  Trace((int)record->ExceptionCode);
+  Trace((int)record->NumberParameters);
+  if (record->NumberParameters >= 2)
+  {
+    Trace((int)record->ExceptionInformation[0]);
+    Trace((int)record->ExceptionInformation[1]);
+  }
+  Trace(context->Rip == (DWORD64)record->ExceptionAddress);
+
+  if ((record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) &&
+      (record->ExceptionInformation[1] == 0x18) &&
+      (context->Rcx == 0x18))
+  {
+    context->Rcx = (DWORD64)&Fixed;
+    return EXCEPTION_CONTINUE_EXECUTION;
+  }
+
+  return EXCEPTION_EXECUTE_HANDLER;
+}
+
+extern "C" __declspec(dllexport) int CatchReadFault(int value)
+{
+  int result = -1;
+  __try { result = ReadFaultyAddress(MakeFaultyAddress(value - 3)); }
+  __except (FilterProcessorFault(GetExceptionInformation())) { result = value + 10; }
+  return result;
+}
+
+extern "C" __declspec(dllexport) int CatchWriteFault(int value)
+{
+  int result = -1;
+  __try { WriteFaultyAddress(MakeFaultyAddress(value * 16), value); }
+  __except (FilterProcessorFault(GetExceptionInformation())) { result = value + 20; }
+  return result;
+}
+
+extern "C" __declspec(dllexport) int CatchDivisionFault(int value)
+{
+  int result = -1;
+  __try { result = DivideFaultyValue(value, &Zero); }
+  __except (FilterProcessorFault(GetExceptionInformation())) { result = value + 30; }
+  return result;
+}
+
+extern "C" __declspec(dllexport) int CatchFloatFault(int value)
+{
+  unsigned int control;
+  int result = -1;
+
+  _controlfp_s(&control, 0, 0);
+  _controlfp_s(NULL, control & ~_EM_ZERODIVIDE, _MCW_EM);
+  __try { result = (int)DivideFloatValue(value, &ZeroFloat); }
+  __except (FilterProcessorFault(GetExceptionInformation())) { result = value + 40; }
+  _clearfp();
+  _controlfp_s(NULL, control, _MCW_EM);
+  return result;
+}
+
+extern "C" __declspec(dllexport) int CatchIllegalInstruction(int value)
+{
+  int result = -1;
+  __try { result = ExecuteIllegalInstruction(&One); }
+  __except (FilterProcessorFault(GetExceptionInformation())) { result = value + 50; }
+  return result;
+}
+
+extern "C" __declspec(dllexport) int ContinueReadFault(int value)
+{
+  int result = -1;
+  __try { result = ReadFaultyAddress(MakeFaultyAddress(value * 8)) - Fixed + value + 60; }
+  __except (FilterProcessorFault(GetExceptionInformation())) { result = -2; }
+  return result;
+}
+
+__attribute__((noinline)) static int ReadUnderFinally(volatile int* address)
+{
+  int result = 0;
+  __try { result = ReadFaultyAddress(address); }
+  __finally { Trace(AbnormalTermination() ? 71 : 70); }
+  return result;
+}
+
+extern "C" __declspec(dllexport) int UnwindReadFault(int value)
+{
+  int result = -1;
+  __try { result = ReadUnderFinally(MakeFaultyAddress(value - 3)); }
+  __except (FilterProcessorFault(GetExceptionInformation())) { result = value + 70; }
+  return result;
+}
+
+extern "C" __declspec(dllexport) int EscapeFault(int value)
+{
+  Mark mark(value * 10 + 8);
+  return ReadFaultyAddress(MakeFaultyAddress(value * 16));
 }
 
 #endif

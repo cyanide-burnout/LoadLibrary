@@ -7,7 +7,9 @@
 # WINEPREFIX is not set. SEH.dll (clang), MinGW.dll (g++ of mingw-w64) and MSVC.dll (clang-cl, xwin) are optional:
 # BUILT_MODES (set by make wine-oracle) lists the modes whose DLL this make built, the others are skipped even when an
 # older DLL is in the directory (without it a mode runs when its DLL is there); REQUIRED_MODES lists the modes that
-# must run, a skipped one fails; the verdict names the skipped ones. Known differences are counted, not failed:
+# must run, a skipped one fails; the verdict names the skipped ones. Two lines fail on either side, as both run the
+# same DLLs: "ymm1 lost" (a fault continued loses the upper half of YMM1) and "missing <name>" (a DLL lacks an export it
+# is built with, which ends its mode with status 3). Known differences are counted, not failed:
 #   - __C_specific_handler of Wine gives the __except block 0 in RAX where the code of compilers expects the
 #     exception code (RtlUnwindEx gets it as the value to return), so a result that is the code here is 0 there;
 #   - a filter that continues a noncontinuable exception gets STATUS_NONCONTINUABLE_EXCEPTION, with the first one
@@ -30,14 +32,15 @@ WINE    = os.environ.get('WINE', 'wine')
 TIMEOUT = 300
 
 PROTOCOL = re.compile(r'^(== |    frame=|  (note|filter|relayfilter|finally|handler|guard|inner guard|result|toplevel|'
-                      r'raise|unwind|escaped|top level|CatchCode|FilterCode|ContinueCode|TraceFinally|FilterOther|'
-                      r'plain|longjump|header|data of the host|constructed|Catch|Rethrow|Replace|'
+                      r'raise|unwind|escaped|top level|CatchCode|FilterCode|ContinueCode|TraceFinally|FilterOther|fault|'
+                      r'ymm1|plain|longjump|header|data of the host|constructed|Catch|Rethrow|Replace|'
                       r'SkipMismatch|CatchInDestructor|CatchOutOfRange|EscapePlain|Escape|threads|cannot load|'
                       r'printed|PrintLine|UseFiles|SearchFiles|UseAnsiFiles|[XY]\+[0-9a-f]+ ))')
-CODE     = re.compile(r'^(e0000[0-9a-f]{3}|c0000025)$')
+CODE     = re.compile(r'^(e0000[0-9a-f]{3}|c0000025|c0000005|c000001d|c0000094|c0000095)$')
 RESULT   = re.compile(r'^(.*(?:result[ =]|CatchCode ))([0-9a-f]+)$')
 ORDER    = re.compile(r'^(  TraceFinally \d+: .*) ([0-9]+)$')
 CHAINED  = re.compile(r'^(  \S*filter code=c0000025 .*) chained=\S+$')
+MISSING  = re.compile(r'^  missing (\S+)$')
 EXIT_HERE  = '  Escape under a guard result=0 taken code=20474343 flags=0 params=1 trace 31 32'
 EXIT_THERE = '  Escape under a guard '
 
@@ -76,9 +79,10 @@ def run(command, directory, environment):
         process = subprocess.run(command, cwd=directory, env=environment, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, timeout=TIMEOUT)
     except subprocess.TimeoutExpired:
-        return 'timeout', []
-    output = process.stdout.decode(errors='replace').replace('\r', '')
-    return process.returncode, [line for line in output.splitlines() if PROTOCOL.match(line)]
+        return 'timeout', [], []
+    output = process.stdout.decode(errors='replace').replace('\r', '').splitlines()
+    return (process.returncode, [line for line in output if PROTOCOL.match(line)],
+            [MISSING.match(line).group(1) for line in output if MISSING.match(line)])
 
 
 # The optional modes: the DLL each one runs and what builds it
@@ -143,8 +147,15 @@ def main():
                 failures += 1 if (mode in required) else 0
                 continue
 
-        result_here, here   = run([binary, directory, mode], directory, environment)
-        result_there, there = run([WINE, 'runner.exe', '.', mode], directory, environment)
+        result_here, here, missing_here    = run([binary, directory, mode], directory, environment)
+        result_there, there, missing_there = run([WINE, 'runner.exe', '.', mode], directory, environment)
+
+        for side, names, lines in (('here', missing_here, here), ('under Wine', missing_there, there)):
+            for name in names:
+                print('%s: %s is missing %s' % (mode, name, side))
+            if '  ymm1 lost' in lines:
+                print('%s: a fault continued loses the upper half of YMM1 %s' % (mode, side))
+                failures += 1
 
         if mode in ('main', 'mingw', 'msvc'):
             if '== library stack: the same' not in here:

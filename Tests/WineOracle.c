@@ -1,10 +1,11 @@
-// Exception.c against Wine: the scenarios of ExceptionTest.c on Y.dll, RtlLookupFunctionEntry() and RtlVirtualUnwind()
-// at every instruction of X.dll and Y.dll, RtlCaptureContext() and RtlRestoreContext(), the filter of
-// SetUnhandledExceptionFilter(), a DLL with __try/__except/__finally built by clang (WineSEH.c) and a DLL with C++
-// exceptions (WineCxx.cpp) built by MinGW g++ (MinGW.dll, imports msvcrt.dll from a provider here) and by clang-cl with
-// the static CRT of MSVC (MSVC.dll, which also runs stdio and files of its CRT, files and searches of KERNEL32),
-// written as a protocol: addresses relative to the images, frames relative to the first frame of a scenario. The same source is built for Linux against LoadLibrary with Exception.c, and with mingw
-// as TEST.dll for Wine, which Y.dll imports (WineRunner.c calls Run, WineGuard.S is the guard of the host there).
+// Exception.c against Wine: the scenarios of ExceptionTest.c on Y.dll, faults of the processor there too,
+// RtlLookupFunctionEntry() and RtlVirtualUnwind() at every instruction of X.dll and Y.dll, RtlCaptureContext() and
+// RtlRestoreContext(), the filter of SetUnhandledExceptionFilter(), a DLL with __try/__except/__finally built by clang
+// (WineSEH.c) and a DLL with C++ exceptions (WineCxx.cpp) built by MinGW g++ (MinGW.dll, imports msvcrt.dll from a
+// provider here) and by clang-cl with the static CRT of MSVC (MSVC.dll, which also runs stdio and files of its CRT,
+// files and searches of KERNEL32), written as a protocol: addresses relative to the images, frames relative to the
+// first frame of a scenario. The same source is built for Linux against LoadLibrary with Exception.c, and with mingw as
+// TEST.dll for Wine, which Y.dll imports (WineRunner.c calls Run, WineGuard.S is the guard of the host there).
 // WineOracle.py runs both and compares.
 //
 // Not in the protocol: the address of an exception raised by RaiseException() and the context its filters get. In
@@ -31,6 +32,10 @@
 #include <windows.h>
 #undef STATUS_UNWIND_CONSOLIDATE
 #undef STATUS_LONGJUMP
+#undef STATUS_ACCESS_VIOLATION
+#undef STATUS_ILLEGAL_INSTRUCTION
+#undef STATUS_INTEGER_DIVIDE_BY_ZERO
+#undef STATUS_INTEGER_OVERFLOW
 #define EXPORT  __declspec(dllexport)
 #define SLASH   "\\"
 #else
@@ -52,6 +57,13 @@
 #define CODE_ESCAPE                       0xe000000a
 #define CODE_GUARD                        0xe000000b
 #define CODE_HOST                         0xe000000c
+
+#define STATUS_ACCESS_VIOLATION           0xc0000005
+#define STATUS_ILLEGAL_INSTRUCTION        0xc000001d
+#define STATUS_INTEGER_DIVIDE_BY_ZERO     0xc0000094
+#define STATUS_INTEGER_OVERFLOW           0xc0000095
+
+#define FAULT_FIXABLE                     0x18        // Touch() reads it: Filter points RCX to Fixed and continues
 
 #define FLAG_NONCONTINUABLE               0x01
 #define FLAG_UNWINDING                    0x02
@@ -158,6 +170,14 @@ static void* Catcher;
 static void* Nested;
 static void* Relay;
 static void* CatchBlock;
+static void* Touch;
+static void* Poke;
+static void* Divide;
+static void* Stop;
+static void* Overflow;
+static void* Vector;
+
+static const uint32_t Fixed = 0x5a5a5a5a;
 
 static RaiseFunction XRaiseException;
 static UnwindFunction XRtlUnwindEx;
@@ -429,6 +449,29 @@ EXPORT int32_t ABI Filter(struct ExceptionPointers* pointers, uint64_t frame)
     case CODE_GUARD:
       Guard(Middle, CODE_UNHANDLED, 0, 0, "inner guard");
       return 1;
+
+    // Faults: the address, the context of the fault, a read continued from Fixed
+    case STATUS_ACCESS_VIOLATION:
+    case STATUS_ILLEGAL_INSTRUCTION:
+    case STATUS_INTEGER_DIVIDE_BY_ZERO:
+    case STATUS_INTEGER_OVERFLOW:
+      Put("  fault at=%s rip=%s rcx=%s rbx=%llx\n", NameAddress((uint64_t)record->ExceptionAddress),
+          NameAddress(pointers->ContextRecord->Rip), NameParameter(pointers->ContextRecord->Rcx),
+          (unsigned long long)pointers->ContextRecord->Rbx);
+
+      if ((record->ExceptionCode == STATUS_ACCESS_VIOLATION) &&
+          (record->ExceptionInformation[1] == FAULT_FIXABLE))
+      {
+        pointers->ContextRecord->Rcx = (uint64_t)&Fixed;
+
+        // The upper halves of YMM go: the fault continues with its own
+        if (__builtin_cpu_supports("avx"))
+          __asm__ volatile ("vzeroupper");
+
+        return -1;
+      }
+
+      return 1;
   }
 
   return 1;
@@ -512,6 +555,10 @@ static void PutResult(int64_t value)
 
 static void RunScenarios()
 {
+  uint8_t pattern[32];
+  uint8_t vector[64];
+  size_t index;
+
   BeginScenario("caught");
   PutResult(Guarded((int64_t)Middle, CODE_CAUGHT, 0));
 
@@ -563,6 +610,47 @@ static void RunScenarios()
 
   BeginScenario("guard host");
   Guard((void*)RaiseFromHost, 0, 0, 0, "guard");
+
+  // Faults of the processor in leaves of Y.dll: a read of NULL, a write, an execution of the headers, a division by
+  // zero, ud2, a read continued, one under the guard of the host
+  BeginScenario("fault read");
+  PutResult(Guarded((int64_t)Touch, 0, 0));
+
+  BeginScenario("fault write");
+  PutResult(Guarded((int64_t)Poke, 0x10, 1));
+
+  BeginScenario("fault execute");
+  PutResult(Guarded((int64_t)(YBase + 0x10), 0, 0));
+
+  BeginScenario("fault divide");
+  PutResult(Guarded((int64_t)Divide, 7, 0));
+
+  BeginScenario("fault overflow");
+  PutResult(Guarded((int64_t)Divide, INT32_MIN, -1));
+
+  BeginScenario("fault illegal");
+  PutResult(Guarded((int64_t)Stop, 0, 0));
+
+  BeginScenario("fault int 4");
+  PutResult(Guarded((int64_t)Overflow, 0, 0));
+
+  BeginScenario("fault continue");
+  PutResult(Guarded((int64_t)Touch, FAULT_FIXABLE, 0));
+
+  if (__builtin_cpu_supports("avx"))
+  {
+    for (index = 0; index < sizeof(pattern); index ++)
+      pattern[index] = (uint8_t)((index * 7) + 1);
+
+    memcpy(vector, pattern, sizeof(pattern));
+    memset(vector + sizeof(pattern), 0, sizeof(pattern));
+    BeginScenario("fault vector");
+    PutResult(Guarded((int64_t)Vector, FAULT_FIXABLE, (int64_t)vector));
+    Put("  ymm1 %s\n", (memcmp(vector + sizeof(pattern), pattern, sizeof(pattern)) == 0) ? "kept" : "lost");
+  }
+
+  BeginScenario("guard fault");
+  Guard(Poke, 0x10, 1, 0, "guard");
 }
 
 // RtlCaptureContext() and RtlRestoreContext()
@@ -851,6 +939,12 @@ static int LoadImages(const char* directory)
   Nested     = GetProcAddress(module, "Nested");
   Relay      = GetProcAddress(module, "Relay");
   CatchBlock = GetProcAddress(module, "CatchBlock");
+  Touch      = GetProcAddress(module, "Touch");
+  Poke       = GetProcAddress(module, "Poke");
+  Divide     = GetProcAddress(module, "Divide");
+  Stop       = GetProcAddress(module, "Stop");
+  Overflow   = GetProcAddress(module, "Overflow");
+  Vector     = GetProcAddress(module, "Vector");
 
   snprintf(path, sizeof(path), "%s\\X.dll", directory);
   if ((module = LoadLibraryA(path)) != NULL)
@@ -937,6 +1031,12 @@ static int LoadImages(const char* directory)
   Nested     = GetProcAddress(image, "Nested");
   Relay      = GetProcAddress(image, "Relay");
   CatchBlock = GetProcAddress(image, "CatchBlock");
+  Touch      = GetProcAddress(image, "Touch");
+  Poke       = GetProcAddress(image, "Poke");
+  Divide     = GetProcAddress(image, "Divide");
+  Stop       = GetProcAddress(image, "Stop");
+  Overflow   = GetProcAddress(image, "Overflow");
+  Vector     = GetProcAddress(image, "Vector");
 
   snprintf(path, sizeof(path), "%s/X.dll", directory);
   if ((image = LoadLibrary(path, providers)) != NULL)
@@ -1082,6 +1182,10 @@ typedef int (ABI *ValueFunction)(int value);
 
 static const char* CxxCalls[] = { "Catch", "SkipMismatch", "Rethrow", "Replace", "CatchInDestructor", "CatchOutOfRange", NULL };
 
+// Faults of the processor under __try of C, in MSVC.dll alone
+static const char* FaultCalls[] = { "CatchReadFault", "CatchWriteFault", "CatchDivisionFault", "CatchFloatFault",
+                                    "CatchIllegalInstruction", "ContinueReadFault", "UnwindReadFault", NULL };
+
 static void* CxxModule;
 static char CxxReference[1024];
 static int CxxRuns;
@@ -1168,6 +1272,7 @@ static void CompareCxxRunsInThreads()
 
 static const char* FileCalls[] = { "UseFiles", "SearchFiles", "UseAnsiFiles", NULL };
 static char FileReference[1024];
+static char FaultReference[1024];
 
 static uintptr_t CompareCxxRunsOnLibraryStack(va_list arguments)
 {
@@ -1179,16 +1284,46 @@ static uintptr_t CompareCxxRunsOnLibraryStack(va_list arguments)
   if (strcmp(text, FileReference) != 0)
     __atomic_fetch_add(&CxxDifferences, 1, __ATOMIC_RELAXED);
 
+  DescribeCxxCalls(FaultCalls, text, sizeof(text));
+
+  if (strcmp(text, FaultReference) != 0)
+    __atomic_fetch_add(&CxxDifferences, 1, __ATOMIC_RELAXED);
+
   return 0;
 }
 
 #endif
 
+// The exports of a list a DLL lacks, each put as missing: one left out would drop its lines here and under Wine alike
+
+static int CountMissingExports(void* module, const char** names)
+{
+  const char** name;
+  int count = 0;
+
+  for (name = names; *name != NULL; name ++)
+  {
+    if (FindCxxSymbol(module, *name) == NULL)
+    {
+      Put("  missing %s\n", *name);
+      count ++;
+    }
+  }
+
+  return count;
+}
+
 static int RunCxxScenarios(const char* directory, const char* file)
 {
-  // EscapeError before Escape, whose exit unwind of g++ Wine does not land; EscapeRaising and EscapeThrowing are in
-  // MSVC.dll alone
-  static const char* escapes[] = { "EscapePlain", "EscapeError", "EscapeRaising", "EscapeThrowing", "Escape", NULL };
+  // EscapeError before Escape, whose exit unwind of g++ Wine does not land; EscapeRaising, EscapeThrowing and
+  // EscapeFault are in MSVC.dll alone
+  static const char* escapes[] = { "EscapePlain", "EscapeError", "EscapeRaising", "EscapeThrowing", "EscapeFault", "Escape",
+                                   NULL };
+
+  // What both DLLs export, what MSVC.dll alone does besides FaultCalls
+  static const char* common[]   = { "SetTrace", "GetConstructed", "GetDestroyed", "EscapePlain", "EscapeError", "Escape", NULL };
+  static const char* specific[] = { "EscapeRaising", "EscapeThrowing", "EscapeFault", "PrintLine", "UseFiles", "SearchFiles",
+                                    "UseAnsiFiles", NULL };
 
   typedef int (ABI *ConstructedFunction)();
   typedef void (ABI *SetTraceFunction)(void (ABI *function)(int value));
@@ -1199,6 +1334,7 @@ static int RunCxxScenarios(const char* directory, const char* file)
   char path[4096];
   int64_t result;
   void* module;
+  int missing;
 
 #ifndef ORACLE_WINDOWS
   // What the guard copies of each in MSVC.dll and how many destructors it runs: the type, what(), the size of the object,
@@ -1210,6 +1346,7 @@ static int RunCxxScenarios(const char* directory, const char* file)
     { "Failure",  "escaped 3", 32, 24, 1   },
     { "Raising",  "",          1,  -1, 10  },
     { "Throwing", "",          4,  -1, 100 },
+    { "",         "",          0,  -1, 0   },
     { ".H",       "",          4,  0,  0   }
   };
 
@@ -1232,6 +1369,14 @@ static int RunCxxScenarios(const char* directory, const char* file)
 
   CxxModule = module;
 
+  // The calls below leave out what the DLL does not export: what it is built to export is required
+  missing = CountMissingExports(module, CxxCalls) + CountMissingExports(module, common);
+  if (strcmp(file, "MSVC.dll") == 0)
+    missing += CountMissingExports(module, FaultCalls) + CountMissingExports(module, specific);
+
+  if (missing > 0)
+    return 3;
+
   Put("  constructed %d\n", ((ConstructedFunction)FindCxxSymbol(module, "GetConstructed"))());
   ((SetTraceFunction)FindCxxSymbol(module, "SetTrace"))(NoteValue);
 
@@ -1245,6 +1390,7 @@ static int RunCxxScenarios(const char* directory, const char* file)
 
 #ifndef ORACLE_WINDOWS
   DescribeCxxCalls(FileCalls, FileReference, sizeof(FileReference));
+  DescribeCxxCalls(FaultCalls, FaultReference, sizeof(FaultReference));
   MakeLibraryCall(CompareCxxRunsOnLibraryStack);
   Put("== library stack: %s\n", (CxxDifferences == 0) ? "the same" : "different");
   CxxRuns        = 0;
@@ -1256,6 +1402,15 @@ static int RunCxxScenarios(const char* directory, const char* file)
 
   Put("  CatchOutOfRange %d", ((ValueFunction)FindCxxSymbol(module, "CatchOutOfRange"))(1));
   PutNotes();
+
+  for (name = FaultCalls; *name != NULL; name ++)
+  {
+    if (FindCxxSymbol(module, *name) == NULL)
+      continue;
+
+    Put("  fault %s %d", *name, ((ValueFunction)FindCxxSymbol(module, *name))(3));
+    PutNotes();
+  }
 
 #ifndef ORACLE_WINDOWS
   msvc    = (FindCxxSymbol(module, "PrintLine") != NULL);
@@ -1323,6 +1478,12 @@ EXPORT int Run(int argc, char** argv)
   const char* mode = (argc > 2) ? argv[2] : "main";
 
   setvbuf(stdout, NULL, _IOFBF, 1 << 16);
+
+#ifndef ORACLE_WINDOWS
+  // Faults of the processor in DLLs as exceptions, as in Windows
+  if (RegisterLibrarySignalHandler() != 0)
+    return 2;
+#endif
 
   if ((argc < 2) || (LoadImages(argv[1]) != 0))
     return 2;

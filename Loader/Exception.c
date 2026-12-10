@@ -28,11 +28,20 @@
 // (STATUS_UNWIND_CONSOLIDATE, a catch block of C++) runs below a frame that unwinds to its target, so a rethrow skips
 // the frames already unwound.
 //
-// Limits: faults of the processor (SIGSEGV, SIGFPE, ...) are not exceptions, they stay signals. Dynamic function
-// tables (RtlAddFunctionTable) and vectored handlers are not there. A handler or filter left by longjmp() of the host
-// stays registered as running until an unwind restores a context above it. The walk stays on the stack the TEB
-// describes: an exception of a call of MakeLibraryCall() made by a handler of an exception on the stack of the thread,
-// not handled inside that call, is unhandled with EXCEPTION_STACK_INVALID (unless the handler calls through a guard)
+// Faults of the processor become exceptions once the host calls RegisterLibrarySignalHandler(): a fault inside a PE
+// image (an access violation, a division by zero, an illegal instruction, a floating point exception that is unmasked)
+// is raised there as Windows raises it, other faults and signals go to the handlers that were there before, and so
+// does a fault nothing handles, delivered to them as the kernel would. A fault continued keeps the extended state of
+// XSAVE it had (upper halves of YMM, AVX-512).
+//
+// Limits: without RegisterLibrarySignalHandler() faults stay signals; with it an overflow of the stack, a fault close
+// to the end of the stack, __fastfail and breakpoints (SIGTRAP) do too. A shadow stack of CET is not followed: unwinds,
+// continues and longjmp() of Windows code move RSP without it, so they fail in a thread that has one (its faults stay
+// signals). Dynamic function tables (RtlAddFunctionTable) and vectored handlers are not there. A handler or filter left
+// by longjmp() of the host stays registered as running until an unwind restores a context above it. The walk stays on
+// the stack the TEB describes: an exception of a call of MakeLibraryCall() made by a handler of an exception on the
+// stack of the thread, not handled inside that call, is unhandled with EXCEPTION_STACK_INVALID (unless the handler
+// calls through a guard)
 
 #define _GNU_SOURCE
 #define LIBRARY_PRIVATE
@@ -44,6 +53,14 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <signal.h>
+#include <pthread.h>
+#include <ucontext.h>
+#include <stdatomic.h>
+#include <errno.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <asm/prctl.h>
 
 #define READ16(pointer)  (*(const uint16_t*)(pointer))
 #define READ32(pointer)  (*(const uint32_t*)(pointer))
@@ -64,6 +81,18 @@
 #define STATUS_NONCONTINUABLE_EXCEPTION   0xc0000025
 #define STATUS_INVALID_DISPOSITION        0xc0000026
 #define STATUS_UNWIND                     0xc0000027
+
+#define STATUS_DATATYPE_MISALIGNMENT      0x80000002
+#define STATUS_ACCESS_VIOLATION           0xc0000005
+#define STATUS_ILLEGAL_INSTRUCTION        0xc000001d
+#define STATUS_FLOAT_DIVIDE_BY_ZERO       0xc000008e
+#define STATUS_FLOAT_INEXACT_RESULT       0xc000008f
+#define STATUS_FLOAT_INVALID_OPERATION    0xc0000090
+#define STATUS_FLOAT_OVERFLOW             0xc0000091
+#define STATUS_FLOAT_STACK_CHECK          0xc0000092
+#define STATUS_FLOAT_UNDERFLOW            0xc0000093
+#define STATUS_INTEGER_DIVIDE_BY_ZERO     0xc0000094
+#define STATUS_INTEGER_OVERFLOW           0xc0000095
 
 #define EXCEPTION_EXECUTE_HANDLER         1
 #define EXCEPTION_CONTINUE_SEARCH         0
@@ -272,6 +301,9 @@ int CaptureLibraryGuard(struct Context* context) __attribute__((visibility("hidd
 void RestoreLibraryContext(struct Context* context) __attribute__((visibility("hidden"), noreturn));
 uint32_t CallLibraryHandler(struct ExceptionRecord* record, uint64_t frame, struct Context* context, struct DispatcherContext* dispatch, ExceptionRoutine handler, struct Dispatch* owner) __attribute__((visibility("hidden")));
 uint64_t CallLibraryConsolidation(struct Context* context, ConsolidateCallback callback, struct ExceptionRecord* record) __attribute__((visibility("hidden")));
+void RaiseLibraryFault() __attribute__((visibility("hidden")));
+void RestoreLibraryFrame(ucontext_t* frame) __attribute__((visibility("hidden"), noreturn));
+void CallForeignHandler(uintptr_t function, int number, siginfo_t* information, ucontext_t* frame, uint64_t stack) __attribute__((visibility("hidden")));
 extern const uint8_t ReturnFromLibraryHandler[] __attribute__((visibility("hidden")));
 extern const uint8_t ReturnFromLibraryConsolidation[] __attribute__((visibility("hidden")));
 
@@ -392,6 +424,72 @@ __asm__
   "  retq\n"
   ".cfi_endproc\n"
   ".size CaptureLibraryGuard, . - CaptureLibraryGuard\n"
+
+  // RaiseLibraryFault(rdi, rsi): where HandleLibrarySignal() sends the thread that faulted, on its stack below the
+  // frame of the signal (rdi, its ucontext) and the siginfo (rsi): the x87 unit and MXCSR are cleared for the dispatch
+  // (the frame has them), RaiseCapturedFault() raises the exception. Unwinders stop here
+
+  ".p2align 4\n"
+  ".globl RaiseLibraryFault\n"
+  ".hidden RaiseLibraryFault\n"
+  ".type RaiseLibraryFault, @function\n"
+  "RaiseLibraryFault:\n"
+  ".cfi_startproc\n"
+  ".cfi_undefined %rip\n"
+  "  fninit\n"
+  "  pushq $0x1f80\n"
+  "  ldmxcsr (%rsp)\n"
+  "  popq %rax\n"
+  "  callq RaiseCapturedFault\n"
+  "  ud2\n"
+  ".cfi_endproc\n"
+  ".size RaiseLibraryFault, . - RaiseLibraryFault\n"
+
+  // RestoreLibraryFrame(rdi): rt_sigreturn on the frame of a signal (rdi, its ucontext), the kernel restores all the
+  // frame holds: the registers, the x87, SSE and extended state of XSAVE, the mask of signals, the alternate stack
+
+  ".p2align 4\n"
+  ".globl RestoreLibraryFrame\n"
+  ".hidden RestoreLibraryFrame\n"
+  ".type RestoreLibraryFrame, @function\n"
+  "RestoreLibraryFrame:\n"
+  ".cfi_startproc\n"
+  ".cfi_undefined %rip\n"
+  "  movq %rdi, %rsp\n"
+  "  movl $15, %eax\n"
+  "  syscall\n"
+  "  ud2\n"
+  ".cfi_endproc\n"
+  ".size RestoreLibraryFrame, . - RestoreLibraryFrame\n"
+
+  // CallForeignHandler(function, number, information, frame, stack): function(number, information, frame) as the kernel
+  // calls a handler of a signal, with three arguments whatever SA_SIGINFO says, on stack (its top) unless it is 0
+
+  ".p2align 4\n"
+  ".globl CallForeignHandler\n"
+  ".hidden CallForeignHandler\n"
+  ".type CallForeignHandler, @function\n"
+  "CallForeignHandler:\n"
+  ".cfi_startproc\n"
+  "  pushq %rbp\n"
+  ".cfi_adjust_cfa_offset 8\n"
+  ".cfi_rel_offset %rbp, 0\n"
+  "  movq %rsp, %rbp\n"
+  ".cfi_def_cfa_register %rbp\n"
+  "  testq %r8, %r8\n"
+  "  cmovzq %rsp, %r8\n"
+  "  andq $-16, %r8\n"
+  "  movq %r8, %rsp\n"
+  "  movq %rdi, %rax\n"
+  "  movl %esi, %edi\n"
+  "  movq %rdx, %rsi\n"
+  "  movq %rcx, %rdx\n"
+  "  callq *%rax\n"
+  "  leave\n"
+  ".cfi_def_cfa %rsp, 8\n"
+  "  retq\n"
+  ".cfi_endproc\n"
+  ".size CallForeignHandler, . - CallForeignHandler\n"
 
   // RestoreLibraryContext(rdi): the registers of the CONTEXT and a jump to its RIP. RIP, RDI and EFLAGS go below the
   // target RSP first, in its red zone, the frames there are gone (no red zone in Windows code, none in a caller of
@@ -1082,15 +1180,39 @@ static uint32_t CallHandler(struct ExceptionRecord* record, struct Context* cont
   return disposition;
 }
 
-static void __attribute__((noreturn)) Fail(const struct ExceptionRecord* record, const char* reason)
+static void ReportLibraryException(const struct ExceptionRecord* record, const char* reason)
 {
   char name[256];
 
   if (GetLibraryAddressName(record->ExceptionAddress, name, sizeof(name)) < 0)
     snprintf(name, sizeof(name), "%p", record->ExceptionAddress);
 
-  LibraryReport(LOG_CRIT, "PE image: exception 0x%08x at %s %s, aborting\n", record->ExceptionCode, name, reason);
+  LibraryReport(LOG_CRIT, "PE image: exception 0x%08x at %s %s\n", record->ExceptionCode, name, reason);
+}
+
+static void __attribute__((noreturn)) Fail(const struct ExceptionRecord* record, const char* reason)
+{
+  char text[256];
+
+  snprintf(text, sizeof(text), "%s, aborting", reason);
+  ReportLibraryException(record, text);
   abort();
+}
+
+// Handlers and guards below the stack the thread goes on with are gone
+
+static void DropLibraryFrames(uint64_t stack)
+{
+  while ((Active != NULL) &&
+         ((uint64_t)Active < stack))
+    Active = Active->outer;
+
+  while ((Guards != NULL) &&
+         ((uint64_t)Guards < stack))
+    Guards = Guards->outer;
+
+  if (Unhandling < stack)
+    Unhandling = 0;
 }
 
 // RtlRestoreContext(): STATUS_LONGJUMP takes the registers from the jump buffer, STATUS_UNWIND_CONSOLIDATE calls the
@@ -1122,17 +1244,7 @@ static void __attribute__((noreturn)) Restore(struct Context* context, struct Ex
     context->ControlWord = buffer->FpCsr;
   }
 
-  // Handlers and guards below the target are gone
-  while ((Active != NULL) &&
-         ((uint64_t)Active < context->Rsp))
-    Active = Active->outer;
-
-  while ((Guards != NULL) &&
-         ((uint64_t)Guards < context->Rsp))
-    Guards = Guards->outer;
-
-  if (Unhandling < context->Rsp)
-    Unhandling = 0;
+  DropLibraryFrames(context->Rsp);
 
   if ((record != NULL) &&
       (record->ExceptionCode == STATUS_UNWIND_CONSOLIDATE) &&
@@ -1248,7 +1360,12 @@ static int DispatchException(struct ExceptionRecord* record, struct Context* ori
   }
 }
 
-static void __attribute__((noreturn)) FilterUnhandledException(struct ExceptionRecord* record, struct Context* context)
+struct Fault;
+
+static void __attribute__((noreturn)) ResumeLibraryFault(struct Context* context, const struct Fault* fault);
+static void __attribute__((noreturn)) ResendLibrarySignal(struct ExceptionRecord* record, const struct Fault* fault);
+
+static void FilterUnhandledException(struct ExceptionRecord* record, struct Context* context, const struct Fault* fault)
 {
   const struct LibraryImport* entry;
   struct ExceptionPointers pointers;
@@ -1270,10 +1387,13 @@ static void __attribute__((noreturn)) FilterUnhandledException(struct ExceptionR
 
     if ((result == EXCEPTION_CONTINUE_EXECUTION) &&
         ((record->ExceptionFlags & EXCEPTION_NONCONTINUABLE) == 0))
-      Restore(context, NULL);
-  }
+    {
+      if (fault != NULL)
+        ResumeLibraryFault(context, fault);
 
-  Fail(record, (record->ExceptionFlags & EXCEPTION_STACK_INVALID) ? "is not handled, the stack of Windows code is broken" : "is not handled");
+      Restore(context, NULL);
+    }
+  }
 }
 
 // A guard of the host takes the exception: it gets the record, the frames from the raise are unwound up to it, and
@@ -1534,7 +1654,9 @@ static void __attribute__((noreturn)) Catch(struct ExceptionRecord* record, stru
   UnwindFromContext(origin, (uint64_t)guard, guard->context.Rip, record, 1, NULL);
 }
 
-static void __attribute__((noreturn)) Raise(struct ExceptionRecord* record, struct Context* origin)
+// fault is the frame of a fault of the processor (RaiseCapturedFault), NULL for an exception raised by code
+
+static void __attribute__((noreturn)) Raise(struct ExceptionRecord* record, struct Context* origin, const struct Fault* fault)
 {
   struct ExceptionRecord status;
   struct Context frames;
@@ -1549,6 +1671,10 @@ static void __attribute__((noreturn)) Raise(struct ExceptionRecord* record, stru
   frames = *origin;
   result = DispatchException(record, origin, &guard);
 
+  if ((result == DISPATCH_CONTINUE) &&
+      (fault != NULL))
+    ResumeLibraryFault(origin, fault);
+
   if (result == DISPATCH_CONTINUE)
     Restore(origin, NULL);
 
@@ -1556,7 +1682,14 @@ static void __attribute__((noreturn)) Raise(struct ExceptionRecord* record, stru
     Catch(record, &frames, guard);
 
   if (result == DISPATCH_UNHANDLED)
-    FilterUnhandledException(record, origin);
+  {
+    FilterUnhandledException(record, origin, fault);
+
+    if (fault != NULL)
+      ResendLibrarySignal(record, fault);
+
+    Fail(record, (record->ExceptionFlags & EXCEPTION_STACK_INVALID) ? "is not handled, the stack of Windows code is broken" : "is not handled");
+  }
 
   // A noncontinuable exception continued or a handler that returned something else: Windows raises a new exception
   // from the dispatcher, its search goes through the frames of this one
@@ -1569,7 +1702,7 @@ static void __attribute__((noreturn)) Raise(struct ExceptionRecord* record, stru
   status.ExceptionAddress = record->ExceptionAddress;
 
   *origin = frames;
-  Raise(&status, origin);
+  Raise(&status, origin, fault);
 }
 
 static void RaiseFromContext(struct Context* context, uint64_t code, uint64_t flags, uint64_t count, const uint64_t* arguments)
@@ -1588,13 +1721,664 @@ static void RaiseFromContext(struct Context* context, uint64_t code, uint64_t fl
     memcpy(record.ExceptionInformation, arguments, record.NumberParameters * sizeof(uint64_t));
   }
 
-  Raise(&record, context);
+  Raise(&record, context, NULL);
 }
 
 static void RaiseRecordFromContext(struct Context* context, struct ExceptionRecord* record)
 {
   record->ExceptionAddress = (void*)context->Rip;
-  Raise(record, context);
+  Raise(record, context, NULL);
+}
+
+// Faults of the processor (RegisterLibrarySignalHandler)
+//
+// HandleLibrarySignal() takes a fault inside a PE image and returns into RaiseLibraryFault() below the frame of the
+// signal, which stays the state of the fault: the registers changed to get there are kept in its __reserved1 (the
+// kernel neither writes nor reads it), a frame on the alternate stack is copied below the fault first, where no later
+// signal overwrites it. So the handler touches no TLS (the first access after a dlopen() may allocate a block of
+// dynamic TLS) and RaiseCapturedFault() builds the CONTEXT and the record out of the handler. A fault continued goes
+// on by rt_sigreturn on its frame with the CONTEXT in it: the kernel restores the extended state of XSAVE (upper
+// halves of YMM, AVX-512) the dispatch does not preserve. Faults outside of images, signals sent, machine checks of
+// memory, signals of the kernel no fault raised and faults on a stack without room for the dispatch go to the action
+// that was there before, as the kernel would deliver them; so does a fault nothing handles, from its frame after the
+// dispatch. So do faults of a thread with a shadow stack of CET: the second rt_sigreturn and the unwinds would fail
+// under it
+
+#define FAULT_REDZONE      128          // Below the RSP of the fault, the frame of the signal is past it
+#define FAULT_RESERVE      0x8000       // Room the dispatch needs below the frame: less, and the fault stays a signal
+#define FAULT_FRAME        0x10000      // A larger frame on the alternate stack is not copied, the fault stays a signal
+#define IMAGE_RANGES       256
+
+#define TEB_SELF           0x0030       // NT_TIB.Self, the TEB at gs:[0x30]
+
+#define FXSAVE_REGISTERS   416          // x87 and SSE in the FXSAVE area, the bytes past XMM15 are not registers
+#define FXSAVE_MXCSR       24
+#define FXSAVE_MXCSR_MASK  28
+#define FXSAVE_MAGIC       464          // struct _fpx_sw_bytes of the kernel in the FXSAVE area: magic1, extended_size
+#define FXSAVE_SIZE        468          //
+#define XSAVE_MAGIC        0x46505853   // FP_XSTATE_MAGIC1: the extended state of XSAVE follows FXSAVE in the frame
+
+#define TRAP_OVERFLOW      4            // Interrupt vectors of x86 (REG_TRAPNO), 4 by int 4
+#define TRAP_SEGMENT       11           //
+#define TRAP_STACK         12
+#define TRAP_PROTECTION    13
+#define TRAP_PAGE          14
+#define TRAP_FLOAT         16
+#define TRAP_ALIGNMENT     17
+#define TRAP_SIMD          19
+#define TRAP_VIRTUAL       20           // #VE, an exception of virtualization of a guest of TDX
+
+#define FAST_FAIL_GATE     ((0x29 << 3) | 2)  // The error code of a protection fault at int 0x29 (__fastfail)
+
+#ifndef SS_AUTODISARM
+#define SS_AUTODISARM      (1U << 31)   // Linux 4.7, sigaltstack(2)
+#endif
+
+// A fault in dispatch: the frame of the signal, with the registers and the state of the fault, its siginfo, and errno
+// as it was, which the dispatch changes
+
+struct Fault
+{
+  ucontext_t* frame;
+  siginfo_t* information;
+  int error;
+};
+
+struct SignalHandler
+{
+  int number;
+  int flags;                            // sa_flags and sa_mask of the action before HandleLibrarySignal()
+  sigset_t mask;                        //
+  _Atomic(uintptr_t) function;          // Its handler, SIG_DFL once SA_RESETHAND has taken it
+};
+
+static struct SignalHandler SignalHandlers[] = { { SIGSEGV }, { SIGBUS }, { SIGILL }, { SIGFPE } };
+
+#define SIGNAL_HANDLERS    (sizeof(SignalHandlers) / sizeof(SignalHandlers[0]))
+
+// Ranges of the loaded images for HandleLibrarySignal(), which cannot take the lock of the loader. TrackLibraryImage()
+// writes a slot under that lock inside its sequence, odd while the slot changes; a reader takes a range only under an
+// even sequence that is the same after it (a seqlock: a slot that another image took meanwhile is never mixed up). A
+// slot in change is skipped, its image does not run yet or any more; a fault inside an image keeps it loaded
+
+struct ImageRange
+{
+  _Atomic(uint64_t) sequence;
+  _Atomic(uint64_t) base;
+  _Atomic(uint64_t) limit;              // 0: the slot is free
+};
+
+static struct ImageRange ImageRanges[IMAGE_RANGES];
+
+static void SetLibraryRange(struct ImageRange* range, uint64_t base, uint64_t limit)
+{
+  uint64_t sequence = atomic_load_explicit(&range->sequence, memory_order_relaxed);
+
+  atomic_store_explicit(&range->sequence, sequence + 1, memory_order_relaxed);
+  atomic_thread_fence(memory_order_release);
+  atomic_store_explicit(&range->base, base, memory_order_relaxed);
+  atomic_store_explicit(&range->limit, limit, memory_order_relaxed);
+  atomic_store_explicit(&range->sequence, sequence + 2, memory_order_release);
+}
+
+static void TrackLibraryImage(int event, struct Module* image)
+{
+  uint64_t base = (uint64_t)image->base;
+  int index;
+
+  if (event == LIBRARY_EVENT_LOADED)
+  {
+    for (index = 0; index < IMAGE_RANGES; index ++)
+      if (atomic_load_explicit(&ImageRanges[index].limit, memory_order_relaxed) == 0)
+      {
+        SetLibraryRange(&ImageRanges[index], base, base + image->size);
+        return;
+      }
+
+    LibraryReport(LOG_WARNING, "PE image %s: more than %d images are loaded, its faults stay signals\n", image->name, IMAGE_RANGES);
+  }
+
+  if (event == LIBRARY_EVENT_UNLOADING)
+  {
+    for (index = 0; index < IMAGE_RANGES; index ++)
+      if ((atomic_load_explicit(&ImageRanges[index].limit, memory_order_relaxed) != 0) &&
+          (atomic_load_explicit(&ImageRanges[index].base, memory_order_relaxed) == base))
+      {
+        SetLibraryRange(&ImageRanges[index], 0, 0);
+        return;
+      }
+  }
+}
+
+static struct LibraryObserver ImageTracker = { NULL, TrackLibraryImage };
+
+static int FindLibraryRange(uint64_t address)
+{
+  uint64_t sequence;
+  uint64_t limit;
+  uint64_t base;
+  int index;
+
+  for (index = 0; index < IMAGE_RANGES; index ++)
+  {
+    sequence = atomic_load_explicit(&ImageRanges[index].sequence, memory_order_acquire);
+    base     = atomic_load_explicit(&ImageRanges[index].base, memory_order_relaxed);
+    limit    = atomic_load_explicit(&ImageRanges[index].limit, memory_order_relaxed);
+
+    atomic_thread_fence(memory_order_acquire);
+
+    if (((sequence & 1) == 0) &&
+        (atomic_load_explicit(&ImageRanges[index].sequence, memory_order_relaxed) == sequence) &&
+        (base <= address) &&
+        (address < limit))
+      return 1;
+  }
+
+  return 0;
+}
+
+static struct SignalHandler* GetPreviousAction(int number)
+{
+  size_t index;
+
+  for (index = 0; index < SIGNAL_HANDLERS; index ++)
+    if (SignalHandlers[index].number == number)
+      return &SignalHandlers[index];
+
+  return NULL;
+}
+
+// The pointer of the shadow stack of CET of the thread, 0 when it has none: rdssp leaves its register as it was then,
+// as it does on processors without CET
+
+static uint64_t GetShadowStack()
+{
+  uint64_t pointer = 0;
+
+  __asm__ volatile ("rdsspq %0" : "+r" (pointer));
+  return pointer;
+}
+
+// The kernel delivers a signal of its own (si_code above 0) whatever the action, even an ignored or blocked one, but
+// BUS_MCEERR_AO: a page of the process found poisoned, sent as any other signal. One the process sends itself with
+// such a code (it alone may) passes for one of the kernel
+
+static int CheckForcedSignal(int number, const siginfo_t* information)
+{
+  return ((information->si_code > 0) &&
+          ((number != SIGBUS) ||
+           (information->si_code != BUS_MCEERR_AO)));
+}
+
+// A fault of the processor comes again when its instruction runs again. A machine check at an access (BUS_MCEERR_AR)
+// is not taken for one: the kernel delivers it also when another thread has mapped the page meanwhile. Nor is
+// BUS_ADRALN without the vector of an alignment check: the detection of a bus lock sends it by #DB, after its
+// instruction. A signal of the kernel (SI_KERNEL) is a fault only with the vector that raises it, a fault of a segment
+// or of the stack for SIGBUS, a protection fault or #VE for SIGSEGV: it also comes for a frame of a signal the kernel
+// could not build and for a broken area of rseq. These carry the vector of the last fault of the thread
+
+static int CheckProcessorFault(int number, const siginfo_t* information, const ucontext_t* frame)
+{
+  greg_t trap = frame->uc_mcontext.gregs[REG_TRAPNO];
+
+  if ((CheckForcedSignal(number, information) == 0) ||
+      ((number == SIGBUS) &&
+       (information->si_code == BUS_MCEERR_AR)))
+    return 0;
+
+  if ((number == SIGBUS) &&
+      (information->si_code == BUS_ADRALN))
+    return (trap == TRAP_ALIGNMENT);
+
+  if (information->si_code != SI_KERNEL)
+    return 1;
+
+  return (((number == SIGBUS) &&
+           ((trap == TRAP_SEGMENT) ||
+            (trap == TRAP_STACK))) ||
+          ((number == SIGSEGV) &&
+           ((trap == TRAP_PROTECTION) ||
+            (trap == TRAP_VIRTUAL))));
+}
+
+// An exception of the processor: a fault, or the trap of int 4 (SIGSEGV of the kernel with the vector of an overflow),
+// which leaves RIP past the instruction and does not come again
+
+static int CheckProcessorException(int number, const siginfo_t* information, const ucontext_t* frame)
+{
+  return ((CheckProcessorFault(number, information, frame) != 0) ||
+          ((number == SIGSEGV) &&
+           (information->si_code == SI_KERNEL) &&
+           (frame->uc_mcontext.gregs[REG_TRAPNO] == TRAP_OVERFLOW)));
+}
+
+// A signal that is not a fault of Windows code goes to the action before ours as the kernel would deliver it: its
+// handler with the mask of that action (the kernel sets it for ours, ResendLibrarySignal() after the dispatch) and
+// errno of the code it interrupts, on the alternate stack for SA_ONSTACK, the alternate stack disarmed for
+// SS_AUTODISARM until the frame comes back (on any stack), once for SA_RESETHAND; the frame comes back when it returns,
+// with errno as the handler leaves it. A signal sent to be ignored is dropped. Under the default action, which the
+// kernel also sets for a signal of its own to be ignored, a fault comes again; any other signal is sent again and
+// opened in the mask, since it came while the thread had it open (in sigsuspend() too)
+
+static void PassForeignSignal(int number, siginfo_t* information, ucontext_t* frame, int error)
+{
+  struct SignalHandler* handler = GetPreviousAction(number);
+  uintptr_t function            = atomic_load(&handler->function);
+  int forced                    = CheckForcedSignal(number, information);
+  int fault                     = CheckProcessorFault(number, information, frame);
+  struct sigaction action;
+  stack_t alternate;
+  uint64_t stack;
+  sigset_t mask;
+
+  if ((function != (uintptr_t)SIG_DFL) &&
+      (function != (uintptr_t)SIG_IGN) &&
+      ((handler->flags & SA_RESETHAND) != 0))
+    function = atomic_exchange(&handler->function, (uintptr_t)SIG_DFL);
+
+  if ((function == (uintptr_t)SIG_IGN) &&
+      (forced == 0))
+  {
+    errno = error;
+    return;
+  }
+
+  if ((function == (uintptr_t)SIG_DFL) ||
+      (function == (uintptr_t)SIG_IGN))
+  {
+    memset(&action, 0, sizeof(struct sigaction));
+    action.sa_handler = SIG_DFL;
+    sigaction(number, &action, NULL);
+
+    if (fault == 0)
+    {
+      if (syscall(SYS_rt_tgsigqueueinfo, getpid(), syscall(SYS_gettid), number, information) < 0)
+        raise(number);
+
+      sigemptyset(&mask);
+      sigaddset(&mask, number);
+      pthread_sigmask(SIG_UNBLOCK, &mask, NULL);
+    }
+
+    errno = error;
+    return;
+  }
+
+  stack = 0;
+  if ((sigaltstack(NULL, &alternate) == 0) &&
+      ((alternate.ss_flags & (SS_DISABLE | SS_ONSTACK)) == 0))
+  {
+    if ((handler->flags & SA_ONSTACK) != 0)
+      stack = (uint64_t)alternate.ss_sp + alternate.ss_size;
+
+    if ((alternate.ss_flags & SS_AUTODISARM) != 0)
+    {
+      alternate.ss_flags = SS_DISABLE;
+      sigaltstack(&alternate, NULL);
+    }
+  }
+
+  errno = error;
+  CallForeignHandler(function, number, information, frame, stack);
+}
+
+// The registers of the fault: the general ones and FXSAVE of the frame of the signal, the segments as they are
+
+static void CopyFaultContext(const ucontext_t* frame, struct Context* context)
+{
+  const greg_t* registers = frame->uc_mcontext.gregs;
+
+  memset(context, 0, sizeof(struct Context));
+
+  context->ContextFlags = 0x10000f;  // CONTEXT_FULL | CONTEXT_SEGMENTS
+  context->Rax          = registers[REG_RAX];
+  context->Rcx          = registers[REG_RCX];
+  context->Rdx          = registers[REG_RDX];
+  context->Rbx          = registers[REG_RBX];
+  context->Rsp          = registers[REG_RSP];
+  context->Rbp          = registers[REG_RBP];
+  context->Rsi          = registers[REG_RSI];
+  context->Rdi          = registers[REG_RDI];
+  context->R8           = registers[REG_R8];
+  context->R9           = registers[REG_R9];
+  context->R10          = registers[REG_R10];
+  context->R11          = registers[REG_R11];
+  context->R12          = registers[REG_R12];
+  context->R13          = registers[REG_R13];
+  context->R14          = registers[REG_R14];
+  context->R15          = registers[REG_R15];
+  context->Rip          = registers[REG_RIP];
+  context->EFlags       = (uint32_t)registers[REG_EFL];
+  context->SegCs        = (uint16_t)registers[REG_CSGSFS];
+
+  __asm__ ("movw %%ds, %0" : "=m" (context->SegDs));
+  __asm__ ("movw %%es, %0" : "=m" (context->SegEs));
+  __asm__ ("movw %%fs, %0" : "=m" (context->SegFs));
+  __asm__ ("movw %%gs, %0" : "=m" (context->SegGs));
+  __asm__ ("movw %%ss, %0" : "=m" (context->SegSs));
+
+  memcpy(context->FltSave, frame->uc_mcontext.fpregs, sizeof(context->FltSave));
+  context->MxCsr = frame->uc_mcontext.fpregs->mxcsr;
+}
+
+// The record Windows raises for the fault, by the vector of the processor and the code of Linux, as Wine does:
+// a page fault is an access violation with the access (0 read, 1 write, 8 execute, from the error code) and the
+// address, a protection fault one at the address ~0; an exception of SSE has MXCSR in ExceptionInformation[1]
+
+static void DescribeLibraryFault(int number, const siginfo_t* information, const ucontext_t* frame, const struct Context* context, struct ExceptionRecord* record)
+{
+  uint64_t trap  = (uint64_t)frame->uc_mcontext.gregs[REG_TRAPNO];
+  uint64_t error = (uint64_t)frame->uc_mcontext.gregs[REG_ERR];
+
+  memset(record, 0, sizeof(struct ExceptionRecord));
+
+  record->ExceptionAddress = (void*)context->Rip;
+
+  if (number == SIGFPE)
+  {
+    switch (information->si_code)
+    {
+      case FPE_INTDIV: record->ExceptionCode = STATUS_INTEGER_DIVIDE_BY_ZERO;  break;
+      case FPE_INTOVF: record->ExceptionCode = STATUS_INTEGER_OVERFLOW;        break;
+      case FPE_FLTDIV: record->ExceptionCode = STATUS_FLOAT_DIVIDE_BY_ZERO;    break;
+      case FPE_FLTOVF: record->ExceptionCode = STATUS_FLOAT_OVERFLOW;          break;
+      case FPE_FLTUND: record->ExceptionCode = STATUS_FLOAT_UNDERFLOW;         break;
+      case FPE_FLTRES: record->ExceptionCode = STATUS_FLOAT_INEXACT_RESULT;    break;
+      default:
+        // The stack fault flag of the x87 status word tells an overflow or underflow of its stack
+        record->ExceptionCode = STATUS_FLOAT_INVALID_OPERATION;
+        if ((trap == TRAP_FLOAT) &&
+            ((READ16(context->FltSave + 2) & 0x40) != 0))
+          record->ExceptionCode = STATUS_FLOAT_STACK_CHECK;
+        break;
+    }
+
+    if (trap == TRAP_SIMD)
+    {
+      record->NumberParameters        = 2;
+      record->ExceptionInformation[1] = context->MxCsr;
+    }
+
+    return;
+  }
+
+  // #VC the kernel of a guest of SEV does not handle comes without its vector, an illegal instruction as #VE is
+  if ((number == SIGBUS) &&
+      (information->si_code == BUS_OBJERR))
+  {
+    record->ExceptionCode = STATUS_ILLEGAL_INSTRUCTION;
+    return;
+  }
+
+  switch (trap)
+  {
+    case TRAP_PAGE:
+      record->ExceptionCode           = STATUS_ACCESS_VIOLATION;
+      record->NumberParameters        = 2;
+      record->ExceptionInformation[0] = (error >> 1) & 0x09;
+      record->ExceptionInformation[1] = (uint64_t)information->si_addr;
+      break;
+
+    case TRAP_PROTECTION:
+    case TRAP_STACK:
+    case TRAP_SEGMENT:
+      record->ExceptionCode           = STATUS_ACCESS_VIOLATION;
+      record->NumberParameters        = 2;
+      record->ExceptionInformation[1] = UINT64_MAX;
+      break;
+
+    case TRAP_ALIGNMENT:
+      record->ExceptionCode = STATUS_DATATYPE_MISALIGNMENT;
+      break;
+
+    case TRAP_OVERFLOW:
+      record->ExceptionCode = STATUS_INTEGER_OVERFLOW;
+      break;
+
+    default:
+      record->ExceptionCode = STATUS_ILLEGAL_INSTRUCTION;
+      break;
+  }
+}
+
+// An exception of the processor (not a signal sent, not a machine check) inside an image, not __fastfail (which no
+// handler sees in Windows), in a thread without a shadow stack, on the stack the TEB describes with room below the
+// frame: the thread leaves the handler into RaiseLibraryFault() with the state of the fault, the frame or its copy off
+// the alternate stack. The TEB comes by GS, not by TLS
+
+static int RedirectLibraryFault(int number, siginfo_t* information, ucontext_t* frame)
+{
+  greg_t* registers = frame->uc_mcontext.gregs;
+  uint8_t* area     = (uint8_t*)frame->uc_mcontext.fpregs;
+  uint64_t stack    = (uint64_t)registers[REG_RSP];
+  uint64_t low      = (uint64_t)frame - sizeof(uint64_t);  // The return address of the handler, the frame is above
+  unsigned long long* saved;
+  ucontext_t* state = frame;
+  uint64_t block    = 0;
+  uint64_t limit;
+  uint64_t size;
+  uint64_t copy;
+
+  if ((CheckProcessorException(number, information, frame) == 0) ||
+      (GetShadowStack() != 0) ||
+      (area == NULL) ||
+      (FindLibraryRange((uint64_t)registers[REG_RIP]) == 0) ||
+      ((number == SIGSEGV) &&
+       (registers[REG_TRAPNO] == TRAP_PROTECTION) &&
+       (registers[REG_ERR] == FAST_FAIL_GATE)) ||
+      (syscall(SYS_arch_prctl, ARCH_GET_GS, &block) < 0) ||
+      (block == 0) ||
+      (READ64(block + TEB_SELF) != block))
+    return 0;
+
+  limit = READ64(block + LIBRARY_TEB_STACK_LIMIT);
+  size  = (READ32(area + FXSAVE_MAGIC) == XSAVE_MAGIC) ? READ32(area + FXSAVE_SIZE) : 512;
+
+  if ((stack < limit) ||
+      (stack > READ64(block + LIBRARY_TEB_STACK_BASE)))
+    return 0;
+
+  // A frame on the alternate stack goes below the red zone of the fault, its XSAVE area aligned to 64 as it was
+  if ((low < limit) ||
+      (low >= stack))
+  {
+    if (((uint64_t)information < low) ||
+        ((uint64_t)area < (uint64_t)information) ||
+        (((uint64_t)area + size - low) > FAULT_FRAME))
+      return 0;
+
+    copy = ((stack - FAULT_REDZONE - size) & ~(uint64_t)63) - ((uint64_t)area - low);
+
+    if (copy < (limit + FAULT_RESERVE))
+      return 0;
+
+    memcpy((void*)copy, (void*)low, (uint64_t)area + size - low);
+
+    state                     = (ucontext_t*)(copy + sizeof(uint64_t));
+    state->uc_mcontext.fpregs = (fpregset_t)(copy + ((uint64_t)area - low));
+    information               = (siginfo_t*)(copy + ((uint64_t)information - low));
+    low                       = copy;
+  }
+
+  if (low < (limit + FAULT_RESERVE))
+    return 0;
+
+  // The registers of the fault RaiseCapturedFault() takes back
+  saved    = state->uc_mcontext.__reserved1;
+  saved[0] = (unsigned long long)registers[REG_RIP];
+  saved[1] = (unsigned long long)registers[REG_RSP];
+  saved[2] = (unsigned long long)registers[REG_EFL];
+  saved[3] = (unsigned long long)registers[REG_RDI];
+  saved[4] = (unsigned long long)registers[REG_RSI];
+
+  // Out of the handler into RaiseLibraryFault(), without the trap, direction and alignment check flags
+  registers[REG_RSP]  = (greg_t)(low & ~(uint64_t)15);
+  registers[REG_RIP]  = (greg_t)RaiseLibraryFault;
+  registers[REG_RDI]  = (greg_t)state;
+  registers[REG_RSI]  = (greg_t)information;
+  registers[REG_EFL] &= ~(greg_t)(0x100 | 0x400 | 0x40000);
+
+  return 1;
+}
+
+static void HandleLibrarySignal(int number, siginfo_t* information, void* context)
+{
+  int error = errno;
+
+  if (RedirectLibraryFault(number, information, (ucontext_t*)context) == 0)
+  {
+    PassForeignSignal(number, information, (ucontext_t*)context, error);
+    return;
+  }
+
+  errno = error;
+}
+
+static void __attribute__((used, noreturn)) RaiseCapturedFault(ucontext_t* frame, siginfo_t* information)
+{
+  const unsigned long long* saved = frame->uc_mcontext.__reserved1;
+  greg_t* registers               = frame->uc_mcontext.gregs;
+  struct ExceptionRecord record;
+  struct Context context;
+  struct Fault fault;
+
+  registers[REG_RIP] = (greg_t)saved[0];
+  registers[REG_RSP] = (greg_t)saved[1];
+  registers[REG_EFL] = (greg_t)saved[2];
+  registers[REG_RDI] = (greg_t)saved[3];
+  registers[REG_RSI] = (greg_t)saved[4];
+
+  CopyFaultContext(frame, &context);
+  DescribeLibraryFault(information->si_signo, information, frame, &context, &record);
+
+  fault.frame       = frame;
+  fault.information = information;
+  fault.error       = errno;
+
+  Raise(&record, &context, &fault);
+}
+
+// A fault continued goes on from its frame: the registers of the CONTEXT go there, its x87 and SSE into the FXSAVE area
+// with MXCSR sanitized as Windows does; the rest (the extended state of XSAVE) stays as it was at the fault
+
+static void __attribute__((noreturn)) ResumeLibraryFault(struct Context* context, const struct Fault* fault)
+{
+  greg_t* registers = fault->frame->uc_mcontext.gregs;
+  uint8_t* area     = (uint8_t*)fault->frame->uc_mcontext.fpregs;
+  uint32_t mask     = READ32(area + FXSAVE_MXCSR_MASK);
+  uint32_t control  = context->MxCsr & ((mask != 0) ? mask : 0xffbf);
+
+  registers[REG_RAX] = (greg_t)context->Rax;
+  registers[REG_RCX] = (greg_t)context->Rcx;
+  registers[REG_RDX] = (greg_t)context->Rdx;
+  registers[REG_RBX] = (greg_t)context->Rbx;
+  registers[REG_RSP] = (greg_t)context->Rsp;
+  registers[REG_RBP] = (greg_t)context->Rbp;
+  registers[REG_RSI] = (greg_t)context->Rsi;
+  registers[REG_RDI] = (greg_t)context->Rdi;
+  registers[REG_R8]  = (greg_t)context->R8;
+  registers[REG_R9]  = (greg_t)context->R9;
+  registers[REG_R10] = (greg_t)context->R10;
+  registers[REG_R11] = (greg_t)context->R11;
+  registers[REG_R12] = (greg_t)context->R12;
+  registers[REG_R13] = (greg_t)context->R13;
+  registers[REG_R14] = (greg_t)context->R14;
+  registers[REG_R15] = (greg_t)context->R15;
+  registers[REG_RIP] = (greg_t)context->Rip;
+  registers[REG_EFL] = (greg_t)context->EFlags;
+
+  memcpy(area, context->FltSave, FXSAVE_REGISTERS);
+  memcpy(area + FXSAVE_MXCSR, &control, sizeof(uint32_t));
+  memcpy(area + FXSAVE_MXCSR_MASK, &mask, sizeof(uint32_t));
+
+  DropLibraryFrames(context->Rsp);
+  errno = fault->error;
+  RestoreLibraryFrame(fault->frame);
+}
+
+// A fault nothing handles goes from its frame to the action before ours, as the kernel would have delivered it: with
+// the mask of the fault, sa_mask and the signal (without SA_NODEFER) blocked. The frame, with what a handler made of
+// it, comes back when the handler returns; the handlers and guards below where it goes on are gone
+
+static void __attribute__((noreturn)) ResendLibrarySignal(struct ExceptionRecord* record, const struct Fault* fault)
+{
+  int number                    = fault->information->si_signo;
+  struct SignalHandler* handler = GetPreviousAction(number);
+  char text[96];
+  sigset_t mask;
+
+  snprintf(text, sizeof(text), "is not handled, signal %d goes to the action before the loader", number);
+  ReportLibraryException(record, text);
+
+  sigemptyset(&mask);
+  memcpy(&mask, &fault->frame->uc_sigmask, sizeof(uint64_t));
+  sigorset(&mask, &mask, &handler->mask);
+  if ((handler->flags & SA_NODEFER) == 0)
+    sigaddset(&mask, number);
+
+  DropLibraryFrames((uint64_t)fault->frame->uc_mcontext.gregs[REG_RSP]);
+  pthread_sigmask(SIG_SETMASK, &mask, NULL);
+  PassForeignSignal(number, fault->information, fault->frame, fault->error);
+
+  DropLibraryFrames((uint64_t)fault->frame->uc_mcontext.gregs[REG_RSP]);
+  RestoreLibraryFrame(fault->frame);
+}
+
+static pthread_once_t SignalOnce = PTHREAD_ONCE_INIT;
+static int SignalResult = 0;
+
+static void InstallLibrarySignalHandler()
+{
+  struct SignalHandler* handler;
+  struct sigaction previous;
+  struct sigaction action;
+  size_t index;
+
+  if (GetShadowStack() != 0)
+  {
+    LibraryReport(LOG_WARNING, "PE images: the thread has a shadow stack of CET, faults of the processor stay signals\n");
+    SignalResult = -1;
+    return;
+  }
+
+  RegisterLibraryObserver(&ImageTracker);
+
+  // The previous action is known before ours can run. Ours has its mask, SA_ONSTACK, SA_RESTART and SA_NODEFER: the
+  // kernel delivers a signal to it as to the previous handler, which PassForeignSignal() calls in its place. A signal
+  // sent to an ignored action comes to ours, which drops it: SA_RESTART restarts the calls it interrupts that can be
+  // restarted
+  for (index = 0; index < SIGNAL_HANDLERS; index ++)
+  {
+    handler = &SignalHandlers[index];
+
+    if (sigaction(handler->number, NULL, &previous) < 0)
+    {
+      SignalResult = -1;
+      return;
+    }
+
+    handler->flags = previous.sa_flags;
+    handler->mask  = previous.sa_mask;
+    atomic_store(&handler->function, ((previous.sa_flags & SA_SIGINFO) != 0) ? (uintptr_t)previous.sa_sigaction : (uintptr_t)previous.sa_handler);
+
+    memset(&action, 0, sizeof(struct sigaction));
+    action.sa_sigaction = HandleLibrarySignal;
+    action.sa_flags     = SA_SIGINFO | (previous.sa_flags & (SA_ONSTACK | SA_RESTART | SA_NODEFER)) |
+                          ((previous.sa_handler == SIG_IGN) ? SA_RESTART : 0);
+    action.sa_mask      = previous.sa_mask;
+
+    if (sigaction(handler->number, &action, NULL) < 0)
+    {
+      SignalResult = -1;
+      return;
+    }
+  }
+}
+
+int RegisterLibrarySignalHandler()
+{
+  pthread_once(&SignalOnce, InstallLibrarySignalHandler);
+  return SignalResult;
 }
 
 // Phase 2: RtlUnwindEx(), handlers of the frames from the caller up to the target frame, then the target frame

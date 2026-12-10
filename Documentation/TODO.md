@@ -7,9 +7,8 @@ now and for where the line with Wine is.
 
 ### Beyond the line (decided: Wine, see "Where the line is" in Design.md)
 
-Faults of the processor as exceptions, the dynamic CRT, real locales,
-`KUSER_SHARED_DATA` and images that are not large address aware are what Wine
-is for. They stay here as a record
+The dynamic CRT, real locales, `KUSER_SHARED_DATA` and images that are not
+large address aware are what Wine is for. They stay here as a record
 of what a DLL may need and what it would take, not as work to do.
 
 - **Not large address aware** images are refused. It would take `MAP_32BIT`
@@ -17,12 +16,6 @@ of what a DLL may need and what it would take, not as work to do.
   included.
 - **Locale and environment.** Code pages are Windows-1252, 437 and UTF-8,
   character types and case are Latin-1, `GetEnvironmentStrings` is empty.
-- **Faults of the processor as exceptions.** `Exception.c` handles exceptions
-  raised by code; SIGSEGV, SIGFPE and SIGILL stay signals, so a `__try`
-  around an access violation or a division by zero does not catch it. It
-  would take a signal handler that builds a CONTEXT from the `ucontext` and
-  dispatches on the stack of the fault, with the reentrancy of everything a
-  handler and a filter may call.
 - **`KUSER_SHARED_DATA` at `0x7ffe0000`.** Not mapped. Some code reads time
   or CPU features from it. It would take a page mapped there with the time
   fields kept updated, only if a DLL reads it (grep the disassembly for
@@ -53,6 +46,16 @@ list in Design.md). Possible work, only for a DLL that imports it:
   on it: its tables come from MSVC alone (`/MT /EHsc`, the default since
   Visual Studio 2019), clang-cl emits those of FH3. A DLL built by MSVC on
   Windows closes it, in the same mode.
+- **Faults that stay signals** with `RegisterLibrarySignalHandler()`: an
+  overflow of the stack (`STATUS_STACK_OVERFLOW` would take an alternate
+  stack of signals per thread and the guard page of Windows), breakpoints
+  (`int3`, SIGTRAP, `STATUS_BREAKPOINT`); a privileged instruction is an
+  access violation at ~0 (`STATUS_PRIVILEGED_INSTRUCTION` in Windows), a
+  SIGBUS of a file mapped past its end an access violation
+  (`STATUS_IN_PAGE_ERROR`); an overflow of `idiv` (`INT_MIN / -1`) is a
+  division by zero, as under Wine 10.0 (whether Windows raises
+  `STATUS_INTEGER_OVERFLOW` there is not checked). Only for a DLL that relies
+  on them.
 - **Dynamic function tables and vectored handlers.** `RtlAddFunctionTable`,
   `RtlInstallFunctionTableCallback` and `AddVectoredExceptionHandler` are not
   there, only for a DLL that generates code or installs such handlers.
