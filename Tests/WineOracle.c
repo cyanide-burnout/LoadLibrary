@@ -283,6 +283,19 @@ struct Caught
   uint64_t information[3];
   char type[128];             // Of the guard here (TryLibraryCall), empty under Wine
   char message[256];          //
+  uint32_t size;              //
+  uint8_t object[256];        //
+};
+
+// What a guard here tells of an exception it takes (RunCxxScenarios)
+
+struct Description
+{
+  const char* type;
+  const char* message;
+  uint32_t size;
+  int offset;
+  int destroyed;
 };
 
 #ifdef ORACLE_WINDOWS
@@ -357,6 +370,8 @@ static int64_t RunUnderGuard(void* function, int64_t value1, int64_t value2, int
     memcpy(caught->information, exception.information, sizeof(caught->information));
     memcpy(caught->type, exception.type, sizeof(caught->type));
     memcpy(caught->message, exception.message, sizeof(caught->message));
+    memcpy(caught->object, exception.object, sizeof(caught->object));
+    caught->size = exception.size;
   }
 
   return result;
@@ -1171,16 +1186,8 @@ static uintptr_t CompareCxxRunsOnLibraryStack(va_list arguments)
 
 static int RunCxxScenarios(const char* directory, const char* file)
 {
-  // EscapeError before Escape, whose exit unwind of g++ Wine does not land
-  static const char* escapes[] = { "EscapePlain", "EscapeError", "Escape", NULL };
-
-#ifndef ORACLE_WINDOWS
-  // The type and what() the guard copies of each, for MSVC.dll (int, std::runtime_error); none of g++ (MinGW.dll)
-  static const char* descriptions[][2] = { { ".H", "" }, { "std::runtime_error", "escaped 3" }, { ".H", "" } };
-
-  int described = 0;
-  int msvc;
-#endif
+  // EscapeError before Escape, whose exit unwind of g++ Wine does not land; EscapeRaising is in MSVC.dll alone
+  static const char* escapes[] = { "EscapePlain", "EscapeError", "EscapeRaising", "Escape", NULL };
 
   typedef int (ABI *ConstructedFunction)();
   typedef void (ABI *SetTraceFunction)(void (ABI *function)(int value));
@@ -1191,6 +1198,27 @@ static int RunCxxScenarios(const char* directory, const char* file)
   char path[4096];
   int64_t result;
   void* module;
+
+#ifndef ORACLE_WINDOWS
+  // What the guard copies of each in MSVC.dll and how many destructors it runs: the type, what(), the size of the object,
+  // where 3 is in it (int, Failure.code), the count of GetDestroyed() (Raising adds 10). Nothing of g++ (MinGW.dll)
+  static const struct Description descriptions[] =
+  {
+    { ".H",      "",          4,  0,  0  },
+    { "Failure", "escaped 3", 32, 24, 1  },
+    { "Raising", "",          1,  -1, 10 },
+    { ".H",      "",          4,  0,  0  }
+  };
+
+  static const struct Description nothing = { "", "", 0, -1, 0 };
+
+  const struct Description* description;
+  ConstructedFunction counter;
+  int described = 0;
+  int destroyed;
+  int32_t value;
+  int msvc;
+#endif
 
   snprintf(path, sizeof(path), "%s" SLASH "%s", directory, file);
   if ((module = OpenCxxLibrary(path)) == NULL)
@@ -1227,11 +1255,19 @@ static int RunCxxScenarios(const char* directory, const char* file)
   PutNotes();
 
 #ifndef ORACLE_WINDOWS
-  msvc = (FindCxxSymbol(module, "PrintLine") != NULL);
+  msvc    = (FindCxxSymbol(module, "PrintLine") != NULL);
+  counter = (ConstructedFunction)FindCxxSymbol(module, "GetDestroyed");
 #endif
 
   for (name = escapes; *name != NULL; name ++)
   {
+    if (FindCxxSymbol(module, *name) == NULL)
+      continue;
+
+#ifndef ORACLE_WINDOWS
+    destroyed = counter();
+#endif
+
     result = RunUnderGuard(FindCxxSymbol(module, *name), 3, 0, 0, &caught);
     Put("  %s under a guard result=%d", *name, (int)result);
     if (caught.taken)
@@ -1239,10 +1275,20 @@ static int RunCxxScenarios(const char* directory, const char* file)
     PutNotes();
 
 #ifndef ORACLE_WINDOWS
-    if ((strcmp(caught.type, msvc ? descriptions[name - escapes][0] : "") != 0) ||
-        (strcmp(caught.message, msvc ? descriptions[name - escapes][1] : "") != 0))
+    description = msvc ? &descriptions[name - escapes] : &nothing;
+    destroyed   = counter() - destroyed;
+    value       = 0;
+
+    if (description->offset >= 0)
+      memcpy(&value, caught.object + description->offset, sizeof(value));
+
+    if ((strcmp(caught.type, description->type) != 0) ||
+        (strcmp(caught.message, description->message) != 0) ||
+        (caught.size != description->size) ||
+        ((description->offset >= 0) && (value != 3)) ||
+        (destroyed != description->destroyed))
     {
-      Put("== described: %s type=%s message=%s\n", *name, caught.type, caught.message);
+      Put("== described: %s type=%s message=%s size=%u value=%d destroyed=%d\n", *name, caught.type, caught.message, caught.size, (int)value, destroyed);
       described ++;
     }
 #endif

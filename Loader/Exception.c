@@ -1397,10 +1397,34 @@ static void UndecorateTypeName(const char* name, char* buffer, size_t size)
   }
 }
 
-// The type and what() of a C++ exception of MSVC taken by a guard, read before the unwind: the object lies in the frame
-// that threw it and is gone at the landing. Nothing is called in the DLL: what() of std::exception of the STL of MSVC
-// is its _What (the pointer after the table of virtual functions), "Unknown exception" when NULL. A rethrow (throw;)
-// has no object in its record, other exceptions are not of C++ of MSVC: the type and the text stay empty
+// The _ThrowInfo of a C++ exception of MSVC with an object, inside the image of the record, and that image; NULL for a
+// rethrow (throw;), whose record has no object, and for exceptions that are not of C++ of MSVC
+
+static const struct CxxThrowInfo* GetCxxThrowInfo(const struct ExceptionRecord* record, struct Module** image)
+{
+  const struct CxxThrowInfo* information;
+
+  if ((record->ExceptionCode != CXX_EXCEPTION_CODE) ||
+      (record->NumberParameters != 4) ||
+      (record->ExceptionInformation[0] < CXX_MAGIC_FIRST) ||
+      (record->ExceptionInformation[0] > CXX_MAGIC_LAST) ||
+      (record->ExceptionInformation[1] == 0) ||
+      ((*image = GetLibraryByAddress((void*)record->ExceptionInformation[2])) == NULL) ||
+      ((uint64_t)(*image)->base != record->ExceptionInformation[3]))
+    return NULL;
+
+  information = (const struct CxxThrowInfo*)record->ExceptionInformation[2];
+
+  if (GetImageAddress(*image, (const uint8_t*)information - (*image)->base, sizeof(struct CxxThrowInfo)) == NULL)
+    return NULL;
+
+  return information;
+}
+
+// The type, what() and the bytes of the object of a C++ exception of MSVC taken by a guard, read before the unwind: the
+// object lies in the frame that threw it and is gone at the landing. Nothing is called in the DLL: what() of
+// std::exception of the STL of MSVC is its _What (the pointer after the table of virtual functions), "Unknown
+// exception" when NULL. Other exceptions leave them empty
 
 static void DescribeCxxException(struct LibraryException* exception, const struct ExceptionRecord* record)
 {
@@ -1408,6 +1432,7 @@ static void DescribeCxxException(struct LibraryException* exception, const struc
   const struct CxxCatchableType* type;
   const struct CxxThrowInfo* information;
   const uint8_t* object;
+  const uint8_t* base;
   const int32_t* types;
   const char* text;
   struct Module* image;
@@ -1415,24 +1440,15 @@ static void DescribeCxxException(struct LibraryException* exception, const struc
 
   exception->type[0]    = '\0';
   exception->message[0] = '\0';
+  exception->size       = 0;
 
-  if ((record->ExceptionCode != CXX_EXCEPTION_CODE) ||
-      (record->NumberParameters != 4) ||
-      (record->ExceptionInformation[0] < CXX_MAGIC_FIRST) ||
-      (record->ExceptionInformation[0] > CXX_MAGIC_LAST) ||
-      (record->ExceptionInformation[1] == 0) ||
-      ((image = GetLibraryByAddress((void*)record->ExceptionInformation[2])) == NULL) ||
-      ((uint64_t)image->base != record->ExceptionInformation[3]))
-    return;
-
-  information = (const struct CxxThrowInfo*)record->ExceptionInformation[2];
-  object      = (const uint8_t*)record->ExceptionInformation[1];
-
-  if ((GetImageAddress(image, (const uint8_t*)information - image->base, sizeof(struct CxxThrowInfo)) == NULL) ||
+  if (((information = GetCxxThrowInfo(record, &image)) == NULL) ||
       ((types = (const int32_t*)GetImageAddress(image, information->types, sizeof(int32_t))) == NULL) ||
       ((count = types[0]) <= 0) ||
       (GetImageAddress(image, information->types, ((size_t)count + 1) * sizeof(int32_t)) == NULL))
     return;
+
+  object = (const uint8_t*)record->ExceptionInformation[1];
 
   for (int32_t index = 0; index < count; index ++)
   {
@@ -1442,18 +1458,66 @@ static void DescribeCxxException(struct LibraryException* exception, const struc
       return;
 
     if (index == 0)
+    {
+      // The type thrown: its name and its body as it is before the destructor runs
       UndecorateTypeName(descriptor->name, exception->type, sizeof(exception->type));
+      exception->size = (type->size > 0) ? (uint32_t)type->size : 0;
+      memcpy(exception->object, object, (exception->size < sizeof(exception->object)) ? exception->size : sizeof(exception->object));
+    }
 
     if (strcmp(descriptor->name, ".?AVexception@std@@") == 0)
     {
       // std::exception in the object: its displacement, through the table of virtual bases for a virtual one
-      if (type->table >= 0)
-        object += *(const int32_t*)(*(const uint8_t* const*)(object + type->table) + type->entry) + type->table;
+      base = object + type->member;
 
-      text = *(const char* const*)(object + type->member + sizeof(void*));
+      if (type->table >= 0)
+        base += *(const int32_t*)(*(const uint8_t* const*)(object + type->table) + type->entry) + type->table;
+
+      text = *(const char* const*)(base + sizeof(void*));
       snprintf(exception->message, sizeof(exception->message), "%s", (text != NULL) ? text : "Unknown exception");
       return;
     }
+  }
+}
+
+typedef void (LIBRARY_ABI *CxxDestructor)(void* object);
+
+static uintptr_t DestroyCxxObject(va_list arguments)
+{
+  CxxDestructor destructor = va_arg(arguments, CxxDestructor);
+  void* object             = va_arg(arguments, void*);
+
+  destructor(object);
+  return 0;
+}
+
+// The object of a C++ exception of MSVC taken by a guard is destroyed as at the end of catch (...), before the unwind:
+// nothing else would (__except of Windows leaves it), and what its destructor frees, as the copy of what() in
+// std::exception, would leak with every exception. The destructor runs under a guard of its own: an exception it raises
+// would otherwise land at the guard of the first one, past the frames that one has to unwind. There it ends with the
+// frames of the destructor unwound and is reported, and the first one goes on. A rethrow (throw;) has no object here
+
+static void DestroyCxxException(const struct ExceptionRecord* record)
+{
+  const struct CxxThrowInfo* information;
+  struct LibraryException failure;
+  const uint8_t* destructor;
+  struct Module* image;
+  char name[256];
+
+  if (((information = GetCxxThrowInfo(record, &image)) == NULL) ||
+      (information->destructor == 0) ||
+      ((destructor = GetImageAddress(image, information->destructor, 1)) == NULL))
+    return;
+
+  TryLibraryCall(&failure, DestroyCxxObject, (CxxDestructor)destructor, (void*)record->ExceptionInformation[1]);
+
+  if (failure.code != 0)
+  {
+    if (GetLibraryAddressName(failure.address, name, sizeof(name)) < 0)
+      snprintf(name, sizeof(name), "%p", failure.address);
+
+    LibraryReport(LOG_WARNING, "PE image: exception 0x%08x at %s in the destructor of the object of a C++ exception taken by a guard, left\n", failure.code, name);
   }
 }
 
@@ -1461,6 +1525,7 @@ static void __attribute__((noreturn)) Catch(struct ExceptionRecord* record, stru
 {
   TakeExceptionRecord(guard->exception, record);
   DescribeCxxException(guard->exception, record);
+  DestroyCxxException(record);
   UnwindFromContext(origin, (uint64_t)guard, guard->context.Rip, record, 1, NULL);
 }
 

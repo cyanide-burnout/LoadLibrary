@@ -54,11 +54,21 @@ __attribute__((noinline)) static void ThrowPlain(int value)
   throw value;
 }
 
-// No destructor on the way: Wine does not land the exit unwind of g++ that one would take (see Escape)
+// An exception a guard describes and destroys: what() and code in its body, its destructor counts. No destructor on
+// the way: Wine does not land the exit unwind of g++ that one would take (see Escape)
+
+static int Destroyed;
+
+struct Failure : std::runtime_error
+{
+  int code;
+  explicit Failure(int value) : std::runtime_error("escaped " + std::to_string(value)), code(value) { }
+  ~Failure() { Destroyed ++; }
+};
 
 __attribute__((noinline)) static void ThrowError(int value)
 {
-  throw std::runtime_error("escaped " + std::to_string(value));
+  throw Failure(value);
 }
 
 __attribute__((noinline)) static void Pass(int value)
@@ -70,6 +80,7 @@ __attribute__((noinline)) static void Pass(int value)
 
 extern "C" __declspec(dllexport) void SetTrace(TraceFunction function) { Trace = function; }
 extern "C" __declspec(dllexport) int GetConstructed() { return Constructed; }
+extern "C" __declspec(dllexport) int GetDestroyed() { return Destroyed; }
 
 extern "C" __declspec(dllexport) int Catch(int value)
 {
@@ -141,6 +152,30 @@ extern "C" __declspec(dllexport) int EscapeError(int value)
   ThrowError(value);
   return -1;
 }
+
+#ifdef _MSC_VER
+
+// An exception whose destructor raises one of SEH, when a guard here destroys it (a destructor is noexcept, functions
+// of C under /EHsc throw nothing of C++, so it leaves the destructor): that one ends at a guard of its own
+
+struct Raising
+{
+  ~Raising() { Destroyed += 10; RaiseException(0xe0000123, 0, 0, NULL); }
+};
+
+__attribute__((noinline)) static void ThrowRaising(int value)
+{
+  if (value != 0)
+    throw Raising();
+}
+
+extern "C" __declspec(dllexport) int EscapeRaising(int value)
+{
+  ThrowRaising(value);
+  return -1;
+}
+
+#endif
 
 #ifdef _MSC_VER
 

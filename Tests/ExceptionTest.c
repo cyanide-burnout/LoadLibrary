@@ -354,7 +354,7 @@ static void RunGuards()
   result = TryLibraryCall(&exception, CallTarget, Middle, (int64_t)CODE_UNHANDLED, (int64_t)0, (int64_t)0);
   CHECK((result == 0) && (exception.code == CODE_UNHANDLED) && (exception.flags == 0) && (exception.count == 0));
   CHECK(exception.address == (uint8_t*)GetProcAddress(Image, "ThrowerCall") + 6);
-  CHECK((exception.type[0] == '\0') && (exception.message[0] == '\0'));       // not C++ of MSVC
+  CHECK((exception.type[0] == '\0') && (exception.message[0] == '\0') && (exception.size == 0));  // not C++ of MSVC
   CHECK(HasNotes(1, NOTE(2, 1)));
   CHECK(marker == 0x0123456789abcdefLL);
   CheckTEB(base, limit);

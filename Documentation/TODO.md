@@ -71,11 +71,12 @@ list in Design.md). Possible work, only for a DLL that imports it:
   let the host pass some exceptions on and read the object of a C++
   exception beyond the type and what() the guard copies; only if a module
   needs it.
-- **What the guard copies of other C++ exceptions.** A rethrow of MSVC
-  (`throw;`) raises a record without the object, which vcruntime keeps per
-  thread; an exception of g++ (`0x20474343`) would take its `std::type_info`
-  and a check of `std::exception` among its bases. Both leave `type` and
-  `message` empty now.
+- **Other C++ exceptions at a guard.** A rethrow of MSVC (`throw;`) raises a
+  record without the object, which vcruntime keeps per thread: the guard
+  neither describes nor destroys it, and it leaks as under `__except` of
+  Windows. An exception of g++ (`0x20474343`) would take its `std::type_info`,
+  a check of `std::exception` among its bases and `__cxa_free_exception`
+  after the destructor; it leaks and stays undescribed now.
 
 ### Diagnostics
 
