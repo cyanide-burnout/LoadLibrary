@@ -1163,6 +1163,7 @@ static int32_t LIBRARY_ABI GetLocaleInfoA(uint32_t locale, uint32_t type, char* 
 #define STD_ERROR_HANDLE             ((uint32_t)-12)
 #define HANDLE_BASE                  0x100
 #define INVALID_HANDLE_VALUE         ((void*)(intptr_t)-1)
+#define INVALID_SET_FILE_POINTER     ((uint32_t)-1)
 #define FILE_TYPE_UNKNOWN            0
 #define FILE_TYPE_DISK               1
 #define FILE_TYPE_CHAR               2
@@ -1452,6 +1453,24 @@ static void* LIBRARY_ABI CreateFileW(const uint16_t* name, uint32_t access, uint
   return MakeFileHandle(descriptor);
 }
 
+// The name in the ANSI page, converted to UTF-16 for CreateFileW() as in Windows
+
+static void* LIBRARY_ABI CreateFileA(const char* name, uint32_t access, uint32_t share, void* security, uint32_t disposition, uint32_t flags, void* model)
+{
+  uint16_t wide[PATH_MAX];
+
+  if (name == NULL)
+    return CreateFileW(NULL, access, share, security, disposition, flags, model);
+
+  if (MultiByteToWideChar(0, 0, (const uint8_t*)name, -1, wide, PATH_MAX) == 0)
+  {
+    SetLastError(ERROR_FILENAME_EXCED_RANGE);
+    return INVALID_HANDLE_VALUE;
+  }
+
+  return CreateFileW(wide, access, share, security, disposition, flags, model);
+}
+
 static int32_t LIBRARY_ABI ReadFile(void* handle, void* data, uint32_t length, uint32_t* count, void* overlapped)
 {
   ssize_t result;
@@ -1565,6 +1584,32 @@ static int32_t LIBRARY_ABI SetFilePointerEx(void* handle, int64_t distance, int6
     *position = offset;
 
   return 1;
+}
+
+// The distance in two halves, or a signed one of 32 bits when high is NULL; the low half of the new position is the
+// result, with high NULL a position past 4 GB too, as in Wine. A low half of 0xffffffff clears the last error, so a
+// caller tells it from INVALID_SET_FILE_POINTER of a failure
+
+static uint32_t LIBRARY_ABI SetFilePointer(void* handle, int32_t distance, int32_t* high, uint32_t method)
+{
+  int64_t position;
+  int64_t value;
+  uint32_t low;
+
+  value = (high != NULL) ? (int64_t)(((uint64_t)(uint32_t)*high << 32) | (uint32_t)distance) : distance;
+
+  if (SetFilePointerEx(handle, value, &position, method) == 0)
+    return INVALID_SET_FILE_POINTER;
+
+  if (high != NULL)
+    *high = (int32_t)(position >> 32);
+
+  low = (uint32_t)position;
+
+  if (low == INVALID_SET_FILE_POINTER)
+    SetLastError(0);
+
+  return low;
 }
 
 static int32_t LIBRARY_ABI SetEndOfFile(void* handle)
@@ -2067,8 +2112,8 @@ static const struct LibraryImport Kernel32Imports[] =
   LIBRARY_IMPORT(GetModuleHandleW),
   LIBRARY_IMPORT(GetModuleHandleExW),
   LIBRARY_IMPORT(LoadLibraryExW),
-  { "FreeLibrary", (void*)FreeKernel32Library },
-  { "GetProcAddress", (void*)WinGetProcAddress },
+  { "FreeLibrary",    (void*)FreeKernel32Library },
+  { "GetProcAddress", (void*)WinGetProcAddress   },
   LIBRARY_IMPORT(GetModuleFileNameA),
   LIBRARY_IMPORT(DisableThreadLibraryCalls),
   LIBRARY_IMPORT(IsDebuggerPresent),
@@ -2094,9 +2139,11 @@ static const struct LibraryImport Kernel32Imports[] =
   LIBRARY_IMPORT(SetStdHandle),
   LIBRARY_IMPORT(GetFileType),
   LIBRARY_IMPORT(SetHandleCount),
+  LIBRARY_IMPORT(CreateFileA),
   LIBRARY_IMPORT(CreateFileW),
   LIBRARY_IMPORT(ReadFile),
   LIBRARY_IMPORT(WriteFile),
+  LIBRARY_IMPORT(SetFilePointer),
   LIBRARY_IMPORT(SetFilePointerEx),
   LIBRARY_IMPORT(SetEndOfFile),
   LIBRARY_IMPORT(FlushFileBuffers),

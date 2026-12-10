@@ -2,8 +2,8 @@
 // libstdc++ and _GCC_specific_handler of libgcc, both linked statically) and MSVC.dll by clang-cl with the static CRT
 // of MSVC (/MT, __CxxFrameHandler3 of libvcruntime), each with the startup of its CRT (a static constructor). Every
 // scenario throws through two frames with destructors, which report to the host in the order they run. MSVC.dll
-// also exports scenarios of stdio and files of its CRT and of searches of KERNEL32, which the host runs when it finds
-// them
+// also exports scenarios of stdio and files of its CRT and of files and searches of KERNEL32, which the host runs when
+// it finds them
 #define _CRT_SECURE_NO_WARNINGS  // fopen() of standard C, not fopen_s()
 
 #include <cerrno>
@@ -247,6 +247,41 @@ extern "C" __declspec(dllexport) int SearchFiles(int value)
     std::remove(*file);
 
   return value + 8;
+}
+
+// CreateFileA() and SetFilePointer() called directly: a move by a signed distance of 32 bits, a negative one, a move by
+// two halves past 4 GB, the low half without them there, the low half 0xffffffff of a success, then a read; a closed
+// handle and a second CREATE_NEW
+
+extern "C" __declspec(dllexport) int UseAnsiFiles(int value)
+{
+  HANDLE file;
+  DWORD count;
+  LONG high;
+  char data[8];
+
+  std::remove("Ansi.bin");
+
+  if ((file = CreateFileA("Ansi.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL)) == INVALID_HANDLE_VALUE)
+    return -(int)GetLastError();
+
+  Trace(WriteFile(file, "abcdef", 6, &count, NULL) && (count == 6));
+  Trace((int)SetFilePointer(file, -2, NULL, FILE_CURRENT));
+  Trace((SetFilePointer(file, -5, NULL, FILE_CURRENT) == INVALID_SET_FILE_POINTER) ? (int)GetLastError() : 0);
+  high = 1;
+  Trace((int)SetFilePointer(file, 16, &high, FILE_BEGIN));
+  Trace((int)high);
+  Trace((int)SetFilePointer(file, 0, NULL, FILE_CURRENT));
+  high = 0;
+  SetLastError(ERROR_ACCESS_DENIED);
+  Trace((SetFilePointer(file, -1, &high, FILE_BEGIN) == INVALID_SET_FILE_POINTER) ? (int)GetLastError() : -1);
+  Trace((int)SetFilePointer(file, 1, NULL, FILE_BEGIN));
+  Trace(ReadFile(file, data, 2, &count, NULL) && (count == 2) && (std::memcmp(data, "bc", 2) == 0));
+  Trace(CloseHandle(file));
+  Trace((SetFilePointer(file, 0, NULL, FILE_CURRENT) == INVALID_SET_FILE_POINTER) ? (int)GetLastError() : 0);
+  Trace((CreateFileA("Ansi.bin", GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL) == INVALID_HANDLE_VALUE) ? (int)GetLastError() : 0);
+  Trace(std::remove("Ansi.bin"));
+  return value + 9;
 }
 
 #endif

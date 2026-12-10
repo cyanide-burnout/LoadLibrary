@@ -795,7 +795,10 @@ Implemented now in `Kernel32.c`:
   Not here: sharing modes, overlapped I/O and `FILE_FLAG_DELETE_ON_CLOSE`
   (refused: a name removed after the open could be another file by then),
   inheritance (descriptors are `O_CLOEXEC`), a move across file systems
-  (`MOVEFILE_COPY_ALLOWED` gives `ERROR_NOT_SAME_DEVICE`);
+  (`MOVEFILE_COPY_ALLOWED` gives `ERROR_NOT_SAME_DEVICE`). For older CRTs:
+  `CreateFileA` (the name in the ANSI page) and `SetFilePointer` (the
+  position in two halves; without the high one a position past 4 GB gives its
+  low half, as in Wine);
 - searches: `FindFirstFileExA`, `FindNextFileA`, `FindClose` (names in the
   ANSI page, one character a byte, `*` and `?` without case of Latin-1, a
   trailing `.*` also matches no extension, the time of the last write stands
@@ -948,8 +951,9 @@ vcruntime, `std::out_of_range` of its STL, the startup of vcruntime and the
 UCRT; then `printf()` to the standard output, a file written in text mode and
 read back in binary and in text mode, sought, told, appended, renamed onto an
 existing name, renamed and removed through the UCRT, and searches of
-`FindFirstFileExA` and `GetModuleHandleExW` by an address called directly,
-the files on a stack of the loader too);
+`FindFirstFileExA`, a file of `CreateFileA` moved over by `SetFilePointer`
+and `GetModuleHandleExW` by an address called directly, the files on a stack
+of the loader too);
 `WineOracle.py` compares the two line by line: the order of filters,
 handlers and termination handlers, the flags, the fields of the dispatcher
 context in both phases, the frames, results and registers. The DLLs of clang,

@@ -2,8 +2,8 @@
 // at every instruction of X.dll and Y.dll, RtlCaptureContext() and RtlRestoreContext(), the filter of
 // SetUnhandledExceptionFilter(), a DLL with __try/__except/__finally built by clang (WineSEH.c) and a DLL with C++
 // exceptions (WineCxx.cpp) built by MinGW g++ (MinGW.dll, imports msvcrt.dll from a provider here) and by clang-cl with
-// the static CRT of MSVC (MSVC.dll, which also runs stdio and files of its CRT and searches of KERNEL32), written as a
-// protocol: addresses relative to the images, frames relative to the first frame of a scenario. The same source is built for Linux against LoadLibrary with Exception.c, and with mingw
+// the static CRT of MSVC (MSVC.dll, which also runs stdio and files of its CRT, files and searches of KERNEL32),
+// written as a protocol: addresses relative to the images, frames relative to the first frame of a scenario. The same source is built for Linux against LoadLibrary with Exception.c, and with mingw
 // as TEST.dll for Wine, which Y.dll imports (WineRunner.c calls Run, WineGuard.S is the guard of the host there).
 // WineOracle.py runs both and compares.
 //
@@ -1147,7 +1147,7 @@ static void CompareCxxRunsInThreads()
 
 // Files too, in one thread: the runs in threads would share the names of their files
 
-static const char* FileCalls[] = { "UseFiles", "SearchFiles", NULL };
+static const char* FileCalls[] = { "UseFiles", "SearchFiles", "UseAnsiFiles", NULL };
 static char FileReference[1024];
 
 static uintptr_t CompareCxxRunsOnLibraryStack(va_list arguments)
@@ -1222,14 +1222,16 @@ static int RunCxxScenarios(const char* directory, const char* file)
     PutNotes();
   }
 
-  // Stdio and files of the CRT and searches of KERNEL32, in MSVC.dll alone: the line it prints comes before the length
-  // printf() returns
+  // Stdio and files of the CRT, files and searches of KERNEL32, in MSVC.dll alone: the line it prints comes before the
+  // length printf() returns
   if ((print = (ValueFunction)FindCxxSymbol(module, "PrintLine")) != NULL)
   {
     Put("  PrintLine %d\n", print(3));
     Put("  UseFiles %d", ((ValueFunction)FindCxxSymbol(module, "UseFiles"))(3));
     PutNotes();
     Put("  SearchFiles %d", ((ValueFunction)FindCxxSymbol(module, "SearchFiles"))(3));
+    PutNotes();
+    Put("  UseAnsiFiles %d", ((ValueFunction)FindCxxSymbol(module, "UseAnsiFiles"))(3));
     PutNotes();
   }
 

@@ -377,6 +377,31 @@ int main()
   CHECK((file != invalid) && (getError() == 183) && (pointerSetter(file, 0, &position, 2) == 1) && (position == 0));
   CHECK(handleCloser(file) == 1);
 
+  // CreateFileA() takes a name in the ANSI page; SetFilePointer() moves by a signed distance of 32 bits or by two halves
+  void* (LIBRARY_ABI *ansiCreator)(const char*, uint32_t, uint32_t, void*, uint32_t, uint32_t, void*) = Find("CreateFileA");
+  uint32_t (LIBRARY_ABI *pointerMover)(void*, int32_t, int32_t*, uint32_t) = Find("SetFilePointer");
+  int32_t high;
+
+  snprintf(path, sizeof(path), "%s\\\xfc.bin", directory);
+  file = ansiCreator(path, 0xc0000000, 0, NULL, 1, 0, NULL);                       // CREATE_NEW
+  CHECK((file != invalid) && (fileWriter(file, "abcdef", 6, &count, NULL) == 1));
+  CHECK(pointerMover(file, -2, NULL, 1) == 4);                                  // FILE_CURRENT
+  CHECK((pointerMover(file, -5, NULL, 1) == 0xffffffff) && (getError() == 131));  // ERROR_NEGATIVE_SEEK
+  high = 1;
+  CHECK((pointerMover(file, 16, &high, 0) == 16) && (high == 1));               // FILE_BEGIN, past 4 GB
+  CHECK(pointerMover(file, 0, NULL, 1) == 16);                                  // the low half without high
+  high = 0;
+  setError(5);
+  CHECK((pointerMover(file, -1, &high, 0) == 0xffffffff) && (high == 0) && (getError() == 0));  // a success
+  CHECK(pointerMover(file, 1, NULL, 0) == 1);
+  CHECK((fileReader(file, data, 2, &count, NULL) == 1) && (count == 2) && (memcmp(data, "bc", 2) == 0));
+  CHECK(handleCloser(file) == 1);
+  CHECK((pointerMover(file, 0, NULL, 1) == 0xffffffff) && (getError() == 6));
+  CHECK((ansiCreator(path, 0x40000000, 0, NULL, 1, 0, NULL) == invalid) && (getError() == 80));
+  CHECK((ansiCreator(NULL, 0x80000000, 1, NULL, 3, 0, NULL) == invalid) && (getError() == 3));
+  snprintf(path, sizeof(path), "%s/\xc3\xbc.bin", directory);
+  CHECK((stat(path, &status) == 0) && (status.st_size == 6) && (unlink(path) == 0));
+
   // MoveFileExW() replaces with MOVEFILE_REPLACE_EXISTING alone
   snprintf(path, sizeof(path), "%s\\Other.txt", directory);
   WidenName(path, otherName);
