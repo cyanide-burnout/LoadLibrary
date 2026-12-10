@@ -231,8 +231,9 @@ uintptr_t MakeLibraryCall(LibraryCallFunction function, ...);
 // call returns 0. Frames of the host between the guard and the DLL are left as by longjmp(), and the TEB gets the stack
 // of the guard back. Pointers in information may point into frames that are gone (the object of a C++ exception), so
 // the guard copies what the host may want of a C++ exception of MSVC (0xe06d7363) before the unwind: the type thrown,
-// what() of std::exception and the bytes of the object; then it runs the destructor of the object, as catch (...)
-// does. An exception outside of guards goes to the filter of SetUnhandledExceptionFilter(), then aborts the process
+// what() of std::exception and the bytes of the object; once the frames are unwound it runs the destructor of the
+// object, as catch (...) does at its end. An exception outside of guards goes to the filter of
+// SetUnhandledExceptionFilter(), then aborts the process
 
 struct LibraryException
 {

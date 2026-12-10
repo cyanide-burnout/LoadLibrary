@@ -155,12 +155,27 @@ extern "C" __declspec(dllexport) int EscapeError(int value)
 
 #ifdef _MSC_VER
 
-// An exception whose destructor raises one of SEH, when a guard here destroys it (a destructor is noexcept, functions
-// of C under /EHsc throw nothing of C++, so it leaves the destructor): that one ends at a guard of its own
+// Exceptions a guard here destroys, as catch (...) does at its end: after the frames on the way are unwound (it counts
+// 10 then, 20 before), and so that what their destructors raise ends at a guard of its own. Raising raises one of SEH
+// (a destructor is noexcept, functions of C under /EHsc throw nothing of C++, so it leaves the destructor), Throwing
+// throws its own type, whose object that guard keeps (100 for one destructor, more for each next one)
+
+static int Unwound;
+
+struct Unwinding
+{
+  ~Unwinding() { Unwound = 1; }
+};
 
 struct Raising
 {
-  ~Raising() { Destroyed += 10; RaiseException(0xe0000123, 0, 0, NULL); }
+  ~Raising() { Destroyed += (Unwound != 0) ? 10 : 20; RaiseException(0xe0000123, 0, 0, NULL); }
+};
+
+struct Throwing
+{
+  int depth;
+  ~Throwing() noexcept(false) { Destroyed += 100; if (depth < 8) throw Throwing{ depth + 1 }; }
 };
 
 __attribute__((noinline)) static void ThrowRaising(int value)
@@ -169,9 +184,23 @@ __attribute__((noinline)) static void ThrowRaising(int value)
     throw Raising();
 }
 
+__attribute__((noinline)) static void ThrowThrowing(int value)
+{
+  if (value != 0)
+    throw Throwing{ 0 };
+}
+
 extern "C" __declspec(dllexport) int EscapeRaising(int value)
 {
+  Unwinding unwinding;
+  Unwound = 0;
   ThrowRaising(value);
+  return -1;
+}
+
+extern "C" __declspec(dllexport) int EscapeThrowing(int value)
+{
+  ThrowThrowing(value);
   return -1;
 }
 

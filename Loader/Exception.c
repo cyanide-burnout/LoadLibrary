@@ -248,6 +248,7 @@ struct Guard
   uint64_t base;                            //
   uint64_t limit;                           //
   struct Guard* outer;                      // The next one up the stack
+  int destruction;                          // 1: the object of a C++ exception of MSVC it takes is destroyed
 };
 
 static __thread struct Guard* Guards = NULL;
@@ -1487,15 +1488,20 @@ static uintptr_t DestroyCxxObject(va_list arguments)
   CxxDestructor destructor = va_arg(arguments, CxxDestructor);
   void* object             = va_arg(arguments, void*);
 
+  // The guard of this call, the innermost, keeps the object of an exception it takes: one the destructor throws of its
+  // own type would otherwise be destroyed in turn, with no end
+  Guards->destruction = 0;
+
   destructor(object);
   return 0;
 }
 
-// The object of a C++ exception of MSVC taken by a guard is destroyed as at the end of catch (...), before the unwind:
-// nothing else would (__except of Windows leaves it), and what its destructor frees, as the copy of what() in
+// The object of a C++ exception of MSVC taken by a guard is destroyed as at the end of catch (...): once the frames
+// are unwound, from below them (UnwindFromContext() at the guard), where the object is still in the frame that threw
+// it. Nothing else would (__except of Windows leaves it), and what its destructor frees, as the copy of what() in
 // std::exception, would leak with every exception. The destructor runs under a guard of its own: an exception it raises
-// would otherwise land at the guard of the first one, past the frames that one has to unwind. There it ends with the
-// frames of the destructor unwound and is reported, and the first one goes on. A rethrow (throw;) has no object here
+// would otherwise land at the guard of the first one, which is landing. There it ends with the frames of the destructor
+// unwound and is reported, and the first one goes on. A rethrow (throw;) has no object here
 
 static void DestroyCxxException(const struct ExceptionRecord* record)
 {
@@ -1525,7 +1531,6 @@ static void __attribute__((noreturn)) Catch(struct ExceptionRecord* record, stru
 {
   TakeExceptionRecord(guard->exception, record);
   DescribeCxxException(guard->exception, record);
-  DestroyCxxException(record);
   UnwindFromContext(origin, (uint64_t)guard, guard->context.Rip, record, 1, NULL);
 }
 
@@ -1640,6 +1645,11 @@ static void UnwindFromContext(struct Context* context, uint64_t frame, uint64_t 
 
         Guards = ((struct Guard*)reference)->outer;
         ((struct Guard*)reference)->context.Rax = (frame != 0) ? value : 1;
+
+        // The unwind of Catch() is done: the object of a C++ exception is still in the frame that threw it, above this
+        if ((frame != 0) && (((struct Guard*)reference)->destruction != 0))
+          DestroyCxxException(record);
+
         Restore(&((struct Guard*)reference)->context, NULL);
 
       case STEP_BROKEN:
@@ -1830,11 +1840,12 @@ uintptr_t TryLibraryCall(struct LibraryException* exception, LibraryCallFunction
 
   memset(exception, 0, sizeof(struct LibraryException));
 
-  guard.exception = exception;
-  guard.block     = GetLibraryTEB();
-  guard.base      = (guard.block != NULL) ? READ64(guard.block + LIBRARY_TEB_STACK_BASE)  : 0;
-  guard.limit     = (guard.block != NULL) ? READ64(guard.block + LIBRARY_TEB_STACK_LIMIT) : 0;
-  guard.outer     = Guards;
+  guard.exception   = exception;
+  guard.destruction = 1;
+  guard.block       = GetLibraryTEB();
+  guard.base        = (guard.block != NULL) ? READ64(guard.block + LIBRARY_TEB_STACK_BASE)  : 0;
+  guard.limit       = (guard.block != NULL) ? READ64(guard.block + LIBRARY_TEB_STACK_LIMIT) : 0;
+  guard.outer       = Guards;
 
   va_start(arguments, function);
 

@@ -582,12 +582,15 @@ before the unwind, it copies the type thrown (`std::runtime_error`, from the
 outside templates stays decorated, `.H` is `int`), for a type derived from
 `std::exception` what() (its `_What` in the STL of MSVC, read without calling
 the DLL), and the first 256 bytes of the object into `type`, `message`, `size`
-and `object` of `struct LibraryException`. Then it runs the destructor of the
-object, as `catch (...)` does at its end (`__except` of Windows leaves it, and
-what it frees, as the copy of what(), would leak with every exception). The
+and `object` of `struct LibraryException`. Once the frames are unwound it runs
+the destructor of the object from below them, where the object still is, as
+`catch (...)` does at its end (`__except` of Windows leaves it, and what it
+frees, as the copy of what(), would leak with every exception). The
 destructor runs under a guard of its own: an exception it raises would
-otherwise land at the guard of the first one past the frames that one has to
-unwind; it ends there, is reported, and the first one goes on. A rethrow
+otherwise land at the guard of the first one, which is landing; it ends
+there, is reported, and the first one goes on. That guard keeps the object of
+the exception it takes: a destructor that throws its own type would otherwise
+destroy objects with no end. A rethrow
 (`throw;`) carries no object, exceptions of g++ are neither described nor
 destroyed: the fields stay empty. `TryLibraryCall` is a weak reference in
 `LoadLibrary.h`, NULL when `Exception.c` is not linked.

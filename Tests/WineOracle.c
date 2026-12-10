@@ -1186,8 +1186,9 @@ static uintptr_t CompareCxxRunsOnLibraryStack(va_list arguments)
 
 static int RunCxxScenarios(const char* directory, const char* file)
 {
-  // EscapeError before Escape, whose exit unwind of g++ Wine does not land; EscapeRaising is in MSVC.dll alone
-  static const char* escapes[] = { "EscapePlain", "EscapeError", "EscapeRaising", "Escape", NULL };
+  // EscapeError before Escape, whose exit unwind of g++ Wine does not land; EscapeRaising and EscapeThrowing are in
+  // MSVC.dll alone
+  static const char* escapes[] = { "EscapePlain", "EscapeError", "EscapeRaising", "EscapeThrowing", "Escape", NULL };
 
   typedef int (ABI *ConstructedFunction)();
   typedef void (ABI *SetTraceFunction)(void (ABI *function)(int value));
@@ -1201,13 +1202,15 @@ static int RunCxxScenarios(const char* directory, const char* file)
 
 #ifndef ORACLE_WINDOWS
   // What the guard copies of each in MSVC.dll and how many destructors it runs: the type, what(), the size of the object,
-  // where 3 is in it (int, Failure.code), the count of GetDestroyed() (Raising adds 10). Nothing of g++ (MinGW.dll)
+  // where 3 is in it (int, Failure.code), the count of GetDestroyed() (Raising adds 10 when destroyed after the unwind,
+  // Throwing 100 for its first destructor alone). Nothing of g++ (MinGW.dll)
   static const struct Description descriptions[] =
   {
-    { ".H",      "",          4,  0,  0  },
-    { "Failure", "escaped 3", 32, 24, 1  },
-    { "Raising", "",          1,  -1, 10 },
-    { ".H",      "",          4,  0,  0  }
+    { ".H",       "",          4,  0,  0   },
+    { "Failure",  "escaped 3", 32, 24, 1   },
+    { "Raising",  "",          1,  -1, 10  },
+    { "Throwing", "",          4,  -1, 100 },
+    { ".H",       "",          4,  0,  0   }
   };
 
   static const struct Description nothing = { "", "", 0, -1, 0 };
