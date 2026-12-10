@@ -82,7 +82,8 @@ unexpected call is never silent.
   the rest over `.pdata`, `__try`/`__except`/`__finally`, the consolidated
   unwinds C++ catch blocks are built on, nested and collided exceptions; a
   guard of the host (`TryLibraryCall`) takes what the DLL does not, after its
-  frames are unwound; outside of guards such an exception goes to
+  frames are unwound (with the type and what() of a C++ exception of MSVC,
+  copied before); outside of guards such an exception goes to
   `SetUnhandledExceptionFilter`, then is reported and aborts. Checked on
   generated DLLs, on `__try` code of clang, on C++ exceptions of MinGW g++
   (libgcc and libstdc++ as they are) and of the static CRT of MSVC

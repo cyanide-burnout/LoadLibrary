@@ -69,7 +69,13 @@ list in Design.md). Possible work, only for a DLL that imports it:
 - **A filter of the host for guards.** A guard takes every exception that
   gets to it. A filter called in phase 1, while the frames are alive, would
   let the host pass some exceptions on and read the object of a C++
-  exception; only if a module needs it.
+  exception beyond the type and what() the guard copies; only if a module
+  needs it.
+- **What the guard copies of other C++ exceptions.** A rethrow of MSVC
+  (`throw;`) raises a record without the object, which vcruntime keeps per
+  thread; an exception of g++ (`0x20474343`) would take its `std::type_info`
+  and a check of `std::exception` among its bases. Both leave `type` and
+  `message` empty now.
 
 ### Diagnostics
 

@@ -576,8 +576,15 @@ host. Guards are a list per thread next to running handlers, and the walk
 takes the innermost of both above a frame of the host: a guard inside a filter
 of a DLL takes what its call raises, guards nest. Pointers among the
 parameters (the object of a C++ exception, `0xe06d7363`) point into frames
-that are gone by the return. `TryLibraryCall` is a weak reference in
-`LoadLibrary.h`, NULL when `Exception.c` is not linked.
+that are gone by the return. So when a guard takes a C++ exception of MSVC,
+before the unwind, it copies the type thrown (`std::runtime_error`, from the
+`_ThrowInfo` of the record; a name that is not of a class or a structure
+outside templates stays decorated, `.H` is `int`) and, for a type derived from
+`std::exception`, what() (its `_What` in the STL of MSVC, read without calling
+the DLL) into `type` and `message` of `struct LibraryException`. A rethrow
+(`throw;`) carries no object, exceptions of g++ are not described: both stay
+empty. `TryLibraryCall` is a weak reference in `LoadLibrary.h`, NULL when
+`Exception.c` is not linked.
 
 An exit unwind (`RtlUnwindEx` without a target frame) ends at the first guard
 too, where the walk of Windows code ends, and the guard keeps the record it

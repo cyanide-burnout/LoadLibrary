@@ -281,6 +281,8 @@ struct Caught
   uint32_t count;
   void* address;
   uint64_t information[3];
+  char type[128];             // Of the guard here (TryLibraryCall), empty under Wine
+  char message[256];          //
 };
 
 #ifdef ORACLE_WINDOWS
@@ -353,6 +355,8 @@ static int64_t RunUnderGuard(void* function, int64_t value1, int64_t value2, int
     caught->count   = exception.count;
     caught->address = exception.address;
     memcpy(caught->information, exception.information, sizeof(caught->information));
+    memcpy(caught->type, exception.type, sizeof(caught->type));
+    memcpy(caught->message, exception.message, sizeof(caught->message));
   }
 
   return result;
@@ -1167,7 +1171,16 @@ static uintptr_t CompareCxxRunsOnLibraryStack(va_list arguments)
 
 static int RunCxxScenarios(const char* directory, const char* file)
 {
-  static const char* escapes[] = { "EscapePlain", "Escape", NULL };
+  // EscapeError before Escape, whose exit unwind of g++ Wine does not land
+  static const char* escapes[] = { "EscapePlain", "EscapeError", "Escape", NULL };
+
+#ifndef ORACLE_WINDOWS
+  // The type and what() the guard copies of each, for MSVC.dll (int, std::runtime_error); none of g++ (MinGW.dll)
+  static const char* descriptions[][2] = { { ".H", "" }, { "std::runtime_error", "escaped 3" }, { ".H", "" } };
+
+  int described = 0;
+  int msvc;
+#endif
 
   typedef int (ABI *ConstructedFunction)();
   typedef void (ABI *SetTraceFunction)(void (ABI *function)(int value));
@@ -1213,6 +1226,10 @@ static int RunCxxScenarios(const char* directory, const char* file)
   Put("  CatchOutOfRange %d", ((ValueFunction)FindCxxSymbol(module, "CatchOutOfRange"))(1));
   PutNotes();
 
+#ifndef ORACLE_WINDOWS
+  msvc = (FindCxxSymbol(module, "PrintLine") != NULL);
+#endif
+
   for (name = escapes; *name != NULL; name ++)
   {
     result = RunUnderGuard(FindCxxSymbol(module, *name), 3, 0, 0, &caught);
@@ -1220,7 +1237,21 @@ static int RunCxxScenarios(const char* directory, const char* file)
     if (caught.taken)
       Put(" taken code=%x flags=%x params=%u", caught.code, caught.flags, caught.count);
     PutNotes();
+
+#ifndef ORACLE_WINDOWS
+    if ((strcmp(caught.type, msvc ? descriptions[name - escapes][0] : "") != 0) ||
+        (strcmp(caught.message, msvc ? descriptions[name - escapes][1] : "") != 0))
+    {
+      Put("== described: %s type=%s message=%s\n", *name, caught.type, caught.message);
+      described ++;
+    }
+#endif
   }
+
+#ifndef ORACLE_WINDOWS
+  if (described == 0)
+    Put("== described: as thrown\n");
+#endif
 
   // Stdio and files of the CRT, files and searches of KERNEL32, in MSVC.dll alone: the line it prints comes before the
   // length printf() returns

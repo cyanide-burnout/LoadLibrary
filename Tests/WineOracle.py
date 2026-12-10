@@ -152,6 +152,14 @@ def main():
                 failures += 1
             here = [line for line in here if not line.startswith('== library stack')]
 
+        if mode in ('mingw', 'msvc'):
+            # The type and what() a guard here copies of C++ exceptions of MSVC (none of g++), not under Wine
+            if '== described: as thrown' not in here:
+                print('%s: the guard describes exceptions not as thrown' % mode)
+                sys.stdout.writelines(line + '\n' for line in here if line.startswith('== described'))
+                failures += 1
+            here = [line for line in here if not line.startswith('== described')]
+
         count = 0
 
         if mode == 'mingw':

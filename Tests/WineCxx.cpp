@@ -54,6 +54,13 @@ __attribute__((noinline)) static void ThrowPlain(int value)
   throw value;
 }
 
+// No destructor on the way: Wine does not land the exit unwind of g++ that one would take (see Escape)
+
+__attribute__((noinline)) static void ThrowError(int value)
+{
+  throw std::runtime_error("escaped " + std::to_string(value));
+}
+
 __attribute__((noinline)) static void Pass(int value)
 {
   Mark mark(value * 10 + 2);
@@ -126,6 +133,12 @@ extern "C" __declspec(dllexport) int Escape(int value)
 extern "C" __declspec(dllexport) int EscapePlain(int value)
 {
   ThrowPlain(value);
+  return -1;
+}
+
+extern "C" __declspec(dllexport) int EscapeError(int value)
+{
+  ThrowError(value);
   return -1;
 }
 

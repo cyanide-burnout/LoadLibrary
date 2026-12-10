@@ -1288,9 +1288,179 @@ static void TakeExceptionRecord(struct LibraryException* exception, const struct
   memcpy(exception->information, record->ExceptionInformation, exception->count * sizeof(uint64_t));
 }
 
+// A C++ exception of MSVC, as _CxxThrowException() of vcruntime raises it: the magic number, the object thrown, its
+// _ThrowInfo and the base of the image whose RVAs _ThrowInfo holds. The same for __CxxFrameHandler3 and 4
+
+#define CXX_EXCEPTION_CODE       0xe06d7363
+#define CXX_MAGIC_FIRST          0x19930520
+#define CXX_MAGIC_LAST           0x19930522
+
+struct CxxThrowInfo
+{
+  uint32_t attributes;
+  int32_t destructor;       // RVAs
+  int32_t forward;          //
+  int32_t types;            // CatchableTypeArray: a count, then RVAs of CatchableType, the type thrown first
+};
+
+struct CxxCatchableType
+{
+  uint32_t properties;
+  int32_t descriptor;       // RVA of the TypeDescriptor
+  int32_t member;           // PMD: the displacement of the base in the object,
+  int32_t table;            // the offset of the pointer to the table of virtual bases (-1 without one),
+  int32_t entry;            // the offset of the displacement of the base in that table
+  int32_t size;
+  int32_t copy;
+};
+
+struct CxxTypeDescriptor
+{
+  const void* table;
+  void* spare;
+  char name[];              // Decorated: .?AVout_of_range@std@@
+};
+
+// Address of size bytes at an RVA inside the image, NULL outside of it
+
+static const uint8_t* GetImageAddress(const struct Module* image, int64_t offset, size_t size)
+{
+  if ((offset >= 0) &&
+      ((uint64_t)offset <= image->size) &&
+      (size <= (image->size - (uint64_t)offset)))
+    return image->base + offset;
+
+  return NULL;
+}
+
+// A class or a structure outside templates as C++ writes it: .?AVout_of_range@std@@ is std::out_of_range. Other names
+// stay decorated (.H is int)
+
+static void UndecorateTypeName(const char* name, char* buffer, size_t size)
+{
+  static const char* const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_";
+
+  const char* parts[16];
+  const char* cursor;
+  size_t position;
+  size_t length;
+  size_t count;
+  int written;
+
+  count = 0;
+
+  if ((strncmp(name, ".?AV", 4) == 0) ||
+      (strncmp(name, ".?AU", 4) == 0))
+  {
+    // The name, then the scopes it is in, each ended by @, all ended by @; a digit is a reference to an earlier name
+    for (cursor = name + 4; (*cursor != '@') && (*cursor != '\0'); cursor += length + 1)
+    {
+      length = strspn(cursor, letters);
+
+      if ((length == 0) ||
+          (cursor[length] != '@') ||
+          ((*cursor >= '0') && (*cursor <= '9')) ||
+          (count == (sizeof(parts) / sizeof(parts[0]))))
+      {
+        count = 0;
+        break;
+      }
+
+      parts[count ++] = cursor;
+    }
+
+    if ((count > 0) &&
+        ((cursor[0] != '@') || (cursor[1] != '\0')))
+      count = 0;
+  }
+
+  if (count == 0)
+  {
+    snprintf(buffer, size, "%s", name);
+    return;
+  }
+
+  buffer[0] = '\0';
+  position  = 0;
+
+  while (count > 0)
+  {
+    count --;
+    length  = strcspn(parts[count], "@");
+    written = snprintf(buffer + position, size - position, "%s%.*s", (position == 0) ? "" : "::", (int)length, parts[count]);
+
+    if ((written < 0) ||
+        ((size_t)written >= (size - position)))
+      break;
+
+    position += (size_t)written;
+  }
+}
+
+// The type and what() of a C++ exception of MSVC taken by a guard, read before the unwind: the object lies in the frame
+// that threw it and is gone at the landing. Nothing is called in the DLL: what() of std::exception of the STL of MSVC
+// is its _What (the pointer after the table of virtual functions), "Unknown exception" when NULL. A rethrow (throw;)
+// has no object in its record, other exceptions are not of C++ of MSVC: the type and the text stay empty
+
+static void DescribeCxxException(struct LibraryException* exception, const struct ExceptionRecord* record)
+{
+  const struct CxxTypeDescriptor* descriptor;
+  const struct CxxCatchableType* type;
+  const struct CxxThrowInfo* information;
+  const uint8_t* object;
+  const int32_t* types;
+  const char* text;
+  struct Module* image;
+  int32_t count;
+
+  exception->type[0]    = '\0';
+  exception->message[0] = '\0';
+
+  if ((record->ExceptionCode != CXX_EXCEPTION_CODE) ||
+      (record->NumberParameters != 4) ||
+      (record->ExceptionInformation[0] < CXX_MAGIC_FIRST) ||
+      (record->ExceptionInformation[0] > CXX_MAGIC_LAST) ||
+      (record->ExceptionInformation[1] == 0) ||
+      ((image = GetLibraryByAddress((void*)record->ExceptionInformation[2])) == NULL) ||
+      ((uint64_t)image->base != record->ExceptionInformation[3]))
+    return;
+
+  information = (const struct CxxThrowInfo*)record->ExceptionInformation[2];
+  object      = (const uint8_t*)record->ExceptionInformation[1];
+
+  if ((GetImageAddress(image, (const uint8_t*)information - image->base, sizeof(struct CxxThrowInfo)) == NULL) ||
+      ((types = (const int32_t*)GetImageAddress(image, information->types, sizeof(int32_t))) == NULL) ||
+      ((count = types[0]) <= 0) ||
+      (GetImageAddress(image, information->types, ((size_t)count + 1) * sizeof(int32_t)) == NULL))
+    return;
+
+  for (int32_t index = 0; index < count; index ++)
+  {
+    if (((type = (const struct CxxCatchableType*)GetImageAddress(image, types[index + 1], sizeof(struct CxxCatchableType))) == NULL) ||
+        ((descriptor = (const struct CxxTypeDescriptor*)GetImageAddress(image, type->descriptor, sizeof(struct CxxTypeDescriptor) + 1)) == NULL) ||
+        (memchr(descriptor->name, '\0', (image->base + image->size) - (const uint8_t*)descriptor->name) == NULL))
+      return;
+
+    if (index == 0)
+      UndecorateTypeName(descriptor->name, exception->type, sizeof(exception->type));
+
+    if (strcmp(descriptor->name, ".?AVexception@std@@") == 0)
+    {
+      // std::exception in the object: its displacement, through the table of virtual bases for a virtual one
+      if (type->table >= 0)
+        object += *(const int32_t*)(*(const uint8_t* const*)(object + type->table) + type->entry) + type->table;
+
+      text = *(const char* const*)(object + type->member + sizeof(void*));
+      snprintf(exception->message, sizeof(exception->message), "%s", (text != NULL) ? text : "Unknown exception");
+      return;
+    }
+  }
+}
+
 static void __attribute__((noreturn)) Catch(struct ExceptionRecord* record, struct Context* origin, struct Guard* guard)
 {
   TakeExceptionRecord(guard->exception, record);
+  DescribeCxxException(guard->exception, record);
   UnwindFromContext(origin, (uint64_t)guard, guard->context.Rip, record, 1, NULL);
 }
 
