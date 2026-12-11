@@ -260,6 +260,10 @@ static uintptr_t CallTarget(va_list arguments)
   return function(value1, value2, value3);
 }
 
+// The same guard through the proxy of LIBRARY_CALL
+
+LIBRARY_CALL(Checked, int64_t, int64_t, int64_t, int64_t)
+
 static int64_t CatchMiddle()
 {
   struct LibraryException exception;
@@ -466,6 +470,18 @@ static void RunGuards()
   result = TryLibraryCall(&exception, CallTarget, Guarded, (int64_t)Middle, (int64_t)CODE_GUARD, (int64_t)0);
   CHECK((result == CODE_GUARD) && (exception.code == 0));
   CHECK(HasNotes(4, NOTE(1, CODE_GUARD), NOTE(2, 1), NOTE(10, CODE_UNHANDLED), NOTE(2, 1)));
+
+  // A typed guard: an exception ends at it and leaves the result as it was, a return gives the result
+  {
+    int64_t value = 77;
+
+    NoteCount = 0;
+    CHECK(TryCheckedCall(&exception, &value, (CheckedFunction)Middle, (int64_t)CODE_UNHANDLED, 0, 0) == -1);
+    CHECK((exception.code == CODE_UNHANDLED) && (value == 77));
+    CHECK(TryCheckedCall(&exception, &value, (CheckedFunction)Guarded, (int64_t)Middle, (int64_t)CODE_CAUGHT, 0) == 0);
+    CHECK((exception.code == 0) && (value == CODE_CAUGHT));
+    CheckTEB(base, limit);
+  }
 
   // Raised by the host: the flags and the parameters
   result = TryLibraryCall(&exception, CallRaise);

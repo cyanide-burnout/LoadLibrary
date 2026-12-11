@@ -8,7 +8,7 @@ Files:
 
 | File | What |
 |---|---|
-| `Loader/LoadLibrary.h` | API: `LoadLibrary`, `GetProcAddress` (also by `LIBRARY_ORDINAL`), `FreeLibrary`, `PatchLibrary`, `PrepareLibraryThread`, `PrepareLibraryStack`, `MakeLibraryCall`, `SetLibraryStack`, `GetLibrarySecurityCookie`, `TryLibraryCall`, `RegisterLibrarySignalHandler`, `AttachLibrary`, `GetLibraryLastError`, `GetLibraryUnresolvedImports`, `GetLibraryAddressName`, `SetLibraryReport`, providers (`LIBRARY_PROVIDER`, `LIBRARY_IMPORT`, `RegisterLibraryProvider`, `FindLibraryImport`), observers (`LIBRARY_OBSERVER`, `RegisterLibraryObserver`) |
+| `Loader/LoadLibrary.h` | API: `LoadLibrary`, `GetProcAddress` (also by `LIBRARY_ORDINAL`), `FreeLibrary`, `PatchLibrary`, `PrepareLibraryThread`, `PrepareLibraryStack`, `MakeLibraryCall`, `LIBRARY_CALL`, `LIBRARY_PROCEDURE`, `SetLibraryStack`, `GetLibrarySecurityCookie`, `TryLibraryCall`, `RegisterLibrarySignalHandler`, `AttachLibrary`, `GetLibraryLastError`, `GetLibraryUnresolvedImports`, `GetLibraryAddressName`, `SetLibraryReport`, providers (`LIBRARY_PROVIDER`, `LIBRARY_IMPORT`, `RegisterLibraryProvider`, `FindLibraryImport`), observers (`LIBRARY_OBSERVER`, `RegisterLibraryObserver`) |
 | `Loader/LoadLibrary.c` | Loader: mapping, relocations, imports, exports, protections, TEB, TLS, registries of providers and modules |
 | `Loader/Kernel32.c` | KERNEL32.dll functions on top of Linux, the provider registers itself (no header: nothing refers to it) |
 | `Loader/FrameBridge.c` | Optional observer: unwind information of DLLs (`.pdata`) translated into DWARF CFI for libgcc and libunwind, so traces pass through DLL frames |
@@ -260,7 +260,15 @@ call it in each of its entry points.
 `MakeLibraryCall(function, ...)` calls `function(va_list)` of System V on a
 stack of the loader for the calling thread, and the function calls the DLL
 through pointers declared with `LIBRARY_ABI`, so the compiler still handles
-the ABI. `PrepareLibraryStack()` prepares the thread and maps its stack once
+the ABI. For the usual case the proxy is generated:
+`LIBRARY_CALL(Encoder, int, void*, const int16_t*)` declares `EncoderFunction`,
+`MakeEncoderCall(function, ...)` that returns the result and
+`TryEncoderCall(&exception, &result, function, ...)` that returns 0 or -1 for
+an exception at the guard (`TryLibraryCall`, or a plain call without
+`Exception.c`); `LIBRARY_PROCEDURE` does the same for a function of `void`.
+Up to 8 arguments, each passed to the proxy by a pointer to it, so `va_arg()`
+promotes nothing and the proxy fetches them in order; anything else (more
+arguments, variadic functions) is written by hand. `PrepareLibraryStack()` prepares the thread and maps its stack once
 (1 MB by default, a guard page below, freed with the TEB). During the call:
 
 - the TEB describes that stack (StackBase, StackLimit), so `__chkstk` probes

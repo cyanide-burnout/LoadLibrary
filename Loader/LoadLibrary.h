@@ -250,6 +250,106 @@ struct LibraryException
 
 uintptr_t TryLibraryCall(struct LibraryException* exception, LibraryCallFunction function, ...) __attribute__((weak));
 
+// Typed calls of a function of a DLL for the usual case, up to 8 arguments: each one goes to the proxy by a pointer to
+// it, so va_arg() promotes nothing (float, char, short and structures pass as they are). LIBRARY_CALL(Encoder, int,
+// void*, const int16_t*) declares EncoderFunction, the pointer to a function of LIBRARY_ABI, and
+//   int MakeEncoderCall(EncoderFunction function, void* argument1, const int16_t* argument2)
+//   int TryEncoderCall(struct LibraryException* exception, int* result, EncoderFunction function, void* argument1,
+//                      const int16_t* argument2)
+// MakeEncoderCall() runs it by MakeLibraryCall() and returns its result. TryEncoderCall() runs it by TryLibraryCall():
+// 0 when it returned (the result in *result), -1 when an exception ended at the guard (*exception has it, *result is
+// left as it was); without Exception.c it calls as MakeEncoderCall() does. LIBRARY_PROCEDURE() is the same for a
+// function of void, without the result. Anything else (more arguments, variadic functions) is written by hand
+
+#define LIBRARY_COUNT(...)           LIBRARY_SELECT(_, ##__VA_ARGS__, 8, 7, 6, 5, 4, 3, 2, 1, 0)
+#define LIBRARY_SELECT(_0, _1, _2, _3, _4, _5, _6, _7, _8, count, ...)  count
+#define LIBRARY_CONCAT(name, count)  name##count
+#define LIBRARY_EXPAND(name, count)  LIBRARY_CONCAT(name, count)
+
+// macro(index, type) for each type in turn; LIBRARY_LIST drops the leading comma of the items
+
+#define LIBRARY_MAP(macro, ...)    LIBRARY_EXPAND(LIBRARY_MAP_, LIBRARY_COUNT(__VA_ARGS__))(macro, ##__VA_ARGS__)
+#define LIBRARY_LIST(macro, ...)   LIBRARY_DROP(_ LIBRARY_MAP(macro, ##__VA_ARGS__))
+#define LIBRARY_DROP(...)          LIBRARY_SKIP(__VA_ARGS__)
+#define LIBRARY_SKIP(first, ...)   __VA_ARGS__
+
+#define LIBRARY_MAP_0(macro)
+#define LIBRARY_MAP_1(macro, a)                       macro(1, a)
+#define LIBRARY_MAP_2(macro, a, b)                    LIBRARY_MAP_1(macro, a) macro(2, b)
+#define LIBRARY_MAP_3(macro, a, b, c)                 LIBRARY_MAP_2(macro, a, b) macro(3, c)
+#define LIBRARY_MAP_4(macro, a, b, c, d)              LIBRARY_MAP_3(macro, a, b, c) macro(4, d)
+#define LIBRARY_MAP_5(macro, a, b, c, d, e)           LIBRARY_MAP_4(macro, a, b, c, d) macro(5, e)
+#define LIBRARY_MAP_6(macro, a, b, c, d, e, f)        LIBRARY_MAP_5(macro, a, b, c, d, e) macro(6, f)
+#define LIBRARY_MAP_7(macro, a, b, c, d, e, f, g)     LIBRARY_MAP_6(macro, a, b, c, d, e, f) macro(7, g)
+#define LIBRARY_MAP_8(macro, a, b, c, d, e, f, g, h)  LIBRARY_MAP_7(macro, a, b, c, d, e, f, g) macro(8, h)
+
+// Functions the macros generate: a unit uses some of them
+
+#define LIBRARY_PROXY  static inline __attribute__((unused))
+
+// Pieces for an argument; the proxy fetches arguments one by one in statements, as the order of evaluation of arguments
+// of a call is unspecified
+
+#define LIBRARY_TYPE(index, type)       , __typeof__(type)
+#define LIBRARY_PARAMETER(index, type)  , __typeof__(type) argument##index
+#define LIBRARY_POINTER(index, type)    , &argument##index
+#define LIBRARY_FETCH(index, type)      __typeof__(type)* argument##index = va_arg(arguments, __typeof__(type)*);
+#define LIBRARY_VALUE(index, type)      , *argument##index
+
+#define LIBRARY_CALL(identifier, returned, ...)                                                                        \
+  typedef __typeof__(returned) (LIBRARY_ABI* identifier##Function)(LIBRARY_LIST(LIBRARY_TYPE, ##__VA_ARGS__));         \
+  LIBRARY_PROXY uintptr_t Invoke##identifier##Call(va_list arguments)                                                  \
+  {                                                                                                                    \
+    identifier##Function function = va_arg(arguments, identifier##Function);                                           \
+    __typeof__(returned)* value   = va_arg(arguments, __typeof__(returned)*);                                          \
+    LIBRARY_MAP(LIBRARY_FETCH, ##__VA_ARGS__)                                                                          \
+    *value = function(LIBRARY_LIST(LIBRARY_VALUE, ##__VA_ARGS__));                                                     \
+    return 0;                                                                                                          \
+  }                                                                                                                    \
+  LIBRARY_PROXY __typeof__(returned) Make##identifier##Call(identifier##Function function                              \
+    LIBRARY_MAP(LIBRARY_PARAMETER, ##__VA_ARGS__))                                                                     \
+  {                                                                                                                    \
+    __typeof__(returned) value;                                                                                        \
+    MakeLibraryCall(Invoke##identifier##Call, function, &value LIBRARY_MAP(LIBRARY_POINTER, ##__VA_ARGS__));           \
+    return value;                                                                                                      \
+  }                                                                                                                    \
+  LIBRARY_PROXY int Try##identifier##Call(struct LibraryException* exception, __typeof__(returned)* value,             \
+    identifier##Function function LIBRARY_MAP(LIBRARY_PARAMETER, ##__VA_ARGS__))                                       \
+  {                                                                                                                    \
+    exception->code = 0;                                                                                               \
+    if (TryLibraryCall == NULL)                                                                                        \
+      MakeLibraryCall(Invoke##identifier##Call, function, value LIBRARY_MAP(LIBRARY_POINTER, ##__VA_ARGS__));          \
+    else                                                                                                               \
+      TryLibraryCall(exception, Invoke##identifier##Call, function, value                                              \
+        LIBRARY_MAP(LIBRARY_POINTER, ##__VA_ARGS__));                                                                  \
+    return (exception->code != 0) ? -1 : 0;                                                                            \
+  }
+
+#define LIBRARY_PROCEDURE(identifier, ...)                                                                             \
+  typedef void (LIBRARY_ABI* identifier##Function)(LIBRARY_LIST(LIBRARY_TYPE, ##__VA_ARGS__));                         \
+  LIBRARY_PROXY uintptr_t Invoke##identifier##Call(va_list arguments)                                                  \
+  {                                                                                                                    \
+    identifier##Function function = va_arg(arguments, identifier##Function);                                           \
+    LIBRARY_MAP(LIBRARY_FETCH, ##__VA_ARGS__)                                                                          \
+    function(LIBRARY_LIST(LIBRARY_VALUE, ##__VA_ARGS__));                                                              \
+    return 0;                                                                                                          \
+  }                                                                                                                    \
+  LIBRARY_PROXY void Make##identifier##Call(identifier##Function function                                              \
+    LIBRARY_MAP(LIBRARY_PARAMETER, ##__VA_ARGS__))                                                                     \
+  {                                                                                                                    \
+    MakeLibraryCall(Invoke##identifier##Call, function LIBRARY_MAP(LIBRARY_POINTER, ##__VA_ARGS__));                   \
+  }                                                                                                                    \
+  LIBRARY_PROXY int Try##identifier##Call(struct LibraryException* exception,                                          \
+    identifier##Function function LIBRARY_MAP(LIBRARY_PARAMETER, ##__VA_ARGS__))                                       \
+  {                                                                                                                    \
+    exception->code = 0;                                                                                               \
+    if (TryLibraryCall == NULL)                                                                                        \
+      MakeLibraryCall(Invoke##identifier##Call, function LIBRARY_MAP(LIBRARY_POINTER, ##__VA_ARGS__));                 \
+    else                                                                                                               \
+      TryLibraryCall(exception, Invoke##identifier##Call, function LIBRARY_MAP(LIBRARY_POINTER, ##__VA_ARGS__));       \
+    return (exception->code != 0) ? -1 : 0;                                                                            \
+  }
+
 // Faults of the processor in Windows code as exceptions of Windows, as there: an access violation (0xc0000005 with the
 // access, 0 read, 1 write, 8 execute, and the address), a division by zero (0xc0000094), an illegal instruction
 // (0xc000001d), an exception of floating point that the code unmasked. Implemented by Exception.c: the reference is

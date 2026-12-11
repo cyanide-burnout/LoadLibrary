@@ -64,7 +64,8 @@ unexpected call is never silent.
 - per-section protections, `PatchLibrary` for a byte pattern found exactly once;
 - a TEB and a PEB per thread on `gs:` (stack bounds, last error, TLS slots),
   so `__chkstk` and friends work as on Windows;
-- a stack per thread for Windows code (`MakeLibraryCall`): the TEB describes
+- a stack per thread for Windows code (`MakeLibraryCall`, typed proxies of
+  `LIBRARY_CALL` and `LIBRARY_PROCEDURE`): the TEB describes
   it during the call, its guard page stops an overflow, unwinders go from DLL
   frames back to the stack of the thread; windows for it chosen by the module
   (`SetLibraryStack`) and the /GS cookie of an image (`GetLibrarySecurityCookie`);

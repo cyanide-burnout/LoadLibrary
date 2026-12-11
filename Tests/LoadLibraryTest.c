@@ -52,6 +52,63 @@ static int LIBRARY_ABI FakeAdd(int value1, int value2)
   return value1 * 100 + value2;
 }
 
+// Typed calls (LIBRARY_CALL, LIBRARY_PROCEDURE): types that va_arg() would promote, each in its place, a structure
+// returned through memory, a function without arguments, one without a result
+
+struct Triple
+{
+  int64_t first;
+  int64_t second;
+  int64_t third;
+};
+
+LIBRARY_CALL(Mixer, double, char, short, float, double, int64_t, uint8_t, float, const char*)
+LIBRARY_CALL(Tripler, struct Triple, int64_t)
+LIBRARY_CALL(Constant, int)
+LIBRARY_CALL(Adder, int, int, int)
+LIBRARY_PROCEDURE(Setter, int*, int)
+
+static struct
+{
+  char letter;
+  short count;
+  float half;
+  double scale;
+  int64_t large;
+  uint8_t small;
+  float quarter;
+  const char* text;
+} Mixed;
+
+static double LIBRARY_ABI MixValues(char letter, short count, float half, double scale, int64_t large, uint8_t small, float quarter, const char* text)
+{
+  Mixed.letter  = letter;
+  Mixed.count   = count;
+  Mixed.half    = half;
+  Mixed.scale   = scale;
+  Mixed.large   = large;
+  Mixed.small   = small;
+  Mixed.quarter = quarter;
+  Mixed.text    = text;
+  return scale * 2;
+}
+
+static struct Triple LIBRARY_ABI MakeTriple(int64_t value)
+{
+  struct Triple triple = { value, value * 2, value * 3 };
+  return triple;
+}
+
+static int LIBRARY_ABI GetConstant()
+{
+  return 42;
+}
+
+static void LIBRARY_ABI SetValue(int* target, int value)
+{
+  *target = value;
+}
+
 // Observer: counts events and checks that a published module is ready (protected, entry known)
 
 static int Published = 0;
@@ -992,6 +1049,37 @@ int main(int argc, char** argv)
     CHECK((probe.frame < probe.base) && (probe.frame > probe.limit) && probe.traced && (probe.big == 1));
 
     SetLibraryStack(1 << 20, 2 << 20, NULL, NULL);
+    FreeLibrary(module);
+  }
+
+  // 22. Typed calls: through the proxies of the macros, a host function of LIBRARY_ABI and an export of a DLL;
+  //     TryLibraryCall() is not linked here, Try...Call() calls as Make...Call() does
+
+  fprintf(stderr, "22. Typed calls\n");
+  {
+    struct LibraryException exception;
+    struct Triple triple;
+    int value;
+
+    CHECK(MakeMixerCall(MixValues, 'a', -3, 0.5f, 1e6, 1LL << 40, 200, 0.25f, "Z") == 2e6);
+    CHECK((Mixed.letter == 'a') && (Mixed.count == -3) && (Mixed.half == 0.5f) && (Mixed.scale == 1e6));
+    CHECK((Mixed.large == (1LL << 40)) && (Mixed.small == 200) && (Mixed.quarter == 0.25f) && (strcmp(Mixed.text, "Z") == 0));
+
+    triple = MakeTriplerCall(MakeTriple, 7);
+    CHECK((triple.first == 7) && (triple.second == 14) && (triple.third == 21));
+    CHECK(MakeConstantCall(GetConstant) == 42);
+
+    value = 0;
+    MakeSetterCall(SetValue, &value, 5);
+    CHECK(value == 5);
+
+    CHECK((module = LoadLibrary(other, NULL)) != NULL);
+    CHECK(MakeAdderCall((AdderFunction)GetProcAddress(module, "Add"), 2, 3) == 5);
+
+    memset(&exception, 0xff, sizeof(exception));
+    value = 0;
+    CHECK((TryAdderCall(&exception, &value, (AdderFunction)GetProcAddress(module, "Add"), 4, 5) == 0) && (exception.code == 0) && (value == 9));
+    CHECK((TrySetterCall(&exception, SetValue, &value, 6) == 0) && (value == 6));
     FreeLibrary(module);
   }
 
